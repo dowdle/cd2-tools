@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-# cd2opus, cd2mp3 - rip an audio CD to Opus or MP3 files
+# cd2opus, cd2mp3, cd2flac - rip an audio CD to Opus, MP3 or FLAC files
 # The name it is started by selects the format. Discs are read by cd2cdi's code.
 # SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
@@ -26,14 +26,19 @@ _path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "cd2cdi")
 _loader = importlib.machinery.SourceFileLoader("cd2cdi", _path)
 cd = importlib.util.module_from_spec(importlib.util.spec_from_loader("cd2cdi", _loader))
 _loader.exec_module(cd)
-MP3 = os.path.basename(sys.argv[0]) == "cd2mp3"
-cd.PROG = PROG = "cd2mp3" if MP3 else "cd2opus"
+PROG = os.path.basename(sys.argv[0])
+MP3, FLAC = PROG == "cd2mp3", PROG == "cd2flac"
+if not MP3 and not FLAC:
+    PROG = "cd2opus"
+cd.PROG = PROG
 FORMAT, ENCODER, SUFFIX = (("MP3", "lame", ".mp3") if MP3
+                           else ("FLAC", "flac", ".flac") if FLAC
                            else ("Opus", "opusenc", ".opus"))
 # LAME's variable bitrate levels, and the average bitrate each aims for
 VBR_LEVELS = {245: 0, 225: 1, 190: 2, 175: 3, 165: 4, 130: 5, 115: 6, 100: 7,
               85: 8, 65: 9}
-# The names that MusicBrainz's own tagger, Picard, uses in Opus and in MP3 files.
+# The names that MusicBrainz's own tagger, Picard, uses in Opus and
+# FLAC files, and in MP3 files.
 # The recording's ID has a special place in MP3 files: see add_recording_id().
 ID_TAGS = {
     "MUSICBRAINZ_ALBUMID": "MusicBrainz Album Id",
@@ -157,7 +162,7 @@ def disc_id(tracks):
 def fetch(url):
     """Return what is at a web address, or nothing if it does not exist."""
     request = urllib.request.Request(
-        url, headers={"User-Agent": f"cdi-tools/{cd.VERSION}"})
+        url, headers={"User-Agent": f"cd2-tools/{cd.VERSION}"})
     for wait in (2, 5, 10, None):
         try:
             with urllib.request.urlopen(request, timeout=20) as reply:
@@ -308,12 +313,28 @@ def file_name(text):
 
 # ------------------------------------------------------------------- encoding
 
-def opus_command(path, bitrate, tags, cover):
-    command = ["opusenc", "--quiet", "--raw", "--raw-rate", "44100",
-               "--bitrate", str(bitrate)]
+def comments(option, tags):
+    """Return the options for the tags of an Opus or FLAC file."""
+    options = []
     for key, values in tags.items():
         for value in values if isinstance(values, list) else [values]:
-            command += ["--comment", f"{key}={value}"]
+            options += [option, f"{key}={value}"]
+    return options
+
+
+def flac_command(path, size, tags, cover):
+    # --verify decodes the result and compares it with the input.
+    command = ["flac", "--silent", "--best", "--verify", "--force-raw-format",
+               "--endian=little", "--sign=signed", "--channels=2", "--bps=16",
+               "--sample-rate=44100", f"--input-size={size}", *comments("--tag", tags)]
+    if cover:
+        command.append(f"--picture=3||||{cover}")
+    return command + ["-o", path, "-"]
+
+
+def opus_command(path, bitrate, tags, cover):
+    command = ["opusenc", "--quiet", "--raw", "--raw-rate", "44100",
+               "--bitrate", str(bitrate), *comments("--comment", tags)]
     if cover:
         command += ["--picture", f"3||||{cover}"]
     return command + ["-", path]
@@ -365,7 +386,11 @@ def add_recording_id(path, recording):
 
 
 def encode(track, path, bitrate, tags, cover):
-    command = (mp3_command if MP3 else opus_command)(path, bitrate, tags, cover)
+    if FLAC:
+        size = sum(count for _, _, count in audio_parts(track)) * cd.SECTOR
+        command = flac_command(path, size, tags, cover)
+    else:
+        command = (mp3_command if MP3 else opus_command)(path, bitrate, tags, cover)
     with tempfile.TemporaryFile() as log:
         child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log, stderr=log,
                                  env={**os.environ, "LC_ALL": "C.UTF-8"})
@@ -481,11 +506,11 @@ def convert(args):
             raise Error("there are no audio tracks")
 
         cover = find_cover(args.cover, titles[0].get("covers"), new)
-        say(f"Encoding {len(jobs)} track(s) at about"
-            f" {args.bitrate} kbit/s")
-        # Room for the result, with a margin for the variable bitrate
+        say(f"Encoding {len(jobs)} track(s)"
+            + ("" if FLAC else f" at about {args.bitrate} kbit/s"))
+        # Room for the result, with a margin as the size varies
         seconds = sum(t.total for t, _, _ in jobs) / 75
-        cd.check_space(args.output, int(seconds * args.bitrate * 1000 / 8 * 1.5) + (1 << 20))
+        cd.check_space(args.output, int(seconds * (1000 if FLAC else args.bitrate * 1.5) * 1000 / 8) + (1 << 20))
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
             waiting = [pool.submit(encode, track, os.path.join(new, file),
                                    args.bitrate, tags, cover) for track, file, tags in jobs]
@@ -496,7 +521,7 @@ def convert(args):
             except BaseException:
                 pool.shutdown(cancel_futures=True)
                 raise
-        # Opus and MP3 files may share a directory, so tell their playlists apart.
+        # Files of different formats may share a directory, so tell their playlists apart.
         write_playlist(os.path.join(new, f"{os.path.basename(target)} ({FORMAT}).m3u8"), jobs)
         os.makedirs(target, exist_ok=True)
         for file in os.listdir(new):
@@ -520,9 +545,12 @@ def parse_args():
                    help="directory for temporary files (default: output DIR)")
     p.add_argument("-n", "--name", metavar="NAME",
                    help="name of the album's directory (default: from the titles)")
-    p.add_argument("-b", "--bitrate", metavar="KBITS", type=int, default=192,
-                   help=f"average bitrate in kbit/s, {LOWEST} to {HIGHEST}"
-                        " (default: 192)")
+    if FLAC:
+        p.set_defaults(bitrate=None)
+    else:
+        p.add_argument("-b", "--bitrate", metavar="KBITS", type=int, default=192,
+                       help=f"average bitrate in kbit/s, {LOWEST} to {HIGHEST}"
+                            " (default: 192)")
     p.add_argument("-m", "--musicbrainz", action="store_true",
                    help="look up the titles and cover online at MusicBrainz")
     p.add_argument("-c", "--cover", metavar="FILE",
@@ -536,12 +564,12 @@ def parse_args():
                    help="overwrite existing files")
     p.add_argument("-h", "--help", action="help", help="show this help and exit")
     p.add_argument("-V", "--version", action="version",
-                   version=f"{PROG} (cdi-tools) {cd.VERSION}", help="show the version and exit")
+                   version=f"{PROG} (cd2-tools) {cd.VERSION}", help="show the version and exit")
     args = p.parse_args()
     if args.name is not None and (not args.name or "/" in args.name
                                   or args.name.startswith(".")):
         p.error("--name must not be empty, contain '/' or start with '.'")
-    if not LOWEST <= args.bitrate <= HIGHEST:
+    if not FLAC and not LOWEST <= args.bitrate <= HIGHEST:
         p.error(f"--bitrate must be from {LOWEST} to {HIGHEST}")
     return args
 

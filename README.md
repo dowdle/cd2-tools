@@ -1,4 +1,15 @@
-# cdi-tools
+# cd2-tools
+
+Convert audio CDs with one command:
+
+| Command | Result |
+|---|---|
+| `cd2opus` | Opus files, about 192 kbit/s |
+| `cd2mp3` | MP3 files, about 192 kbit/s |
+| `cd2flac` | FLAC files, lossless |
+| `cd2cdi` | a DiscJuggler `.cdi` image, for the Atari Jaguar core on MiSTer |
+
+The first three can look up titles and cover art, and tag the files.
 
 `cd2cdi` converts an audio CD to a DiscJuggler `.cdi` image with one command. This is the
 CD format that the [Atari Jaguar core for MiSTer](https://github.com/MiSTer-devel/Jaguar_MiSTer)
@@ -7,9 +18,6 @@ DiscJuggler and Windows are not needed.
 
 It also converts CD images with a cue sheet, including two-session Jaguar games,
 and can examine existing `.cdi` files.
-
-Two more programs, `cd2opus` and `cd2mp3`, rip an audio CD to
-[Opus](https://opus-codec.org/) or MP3 files for listening.
 
 ## Status
 
@@ -20,8 +28,10 @@ This is an early version:
 - A 733 MB game image was unpacked to BIN/CUE and converted back with all track
   data unchanged.
 - That original image works on a MiSTer.
-- **Not yet tested:** a real CD drive (all programs), and loading an image made
-  by `cd2cdi` on a MiSTer.
+- A music CD read from a real drive with `cd2cdi` works in the Jaguar core on a
+  MiSTer.
+- `cd2opus` was used successfully by the author.
+- **Not yet tested:** `cd2flac` with a real CD.
 - **Not yet supported:** reading Jaguar game CDs from a drive.
 
 ## Install on Fedora
@@ -29,12 +39,13 @@ This is an early version:
 ```bash
 sudo dnf install rpm-build
 ./build.sh
-sudo dnf install ./rpms/cdi-tools-*.noarch.rpm
+sudo dnf install ./rpms/cd2-tools-*.noarch.rpm
 ```
 
 `./cd2cdi` also works from the source directory. It needs Python 3, and `cdrdao`
 to read discs. `cd2opus` also needs `opusenc` from `opus-tools`, and
-`cd2mp3` needs `lame`; both need the other programs in the same directory.
+`cd2mp3` needs `lame`, and `cd2flac` needs `flac`; keep all the programs in the
+same directory.
 
 ## Use
 
@@ -46,18 +57,19 @@ cd2cdi --check game.cdi            # examine a .cdi file
 
 See `man cd2cdi` for all options and troubleshooting.
 
-### Opus and MP3 files
+### Opus, MP3 and FLAC files
 
 ```bash
 cd2opus -A "Some Artist" -a "Some Album" -o ~/Music    # the CD in /dev/sr0
 cd2opus -m -o ~/Music                                  # look up titles and cover
 cd2opus -i album.cdi -b 128 -o ~/Music                 # from an image
 cd2mp3 -A "Some Artist" -a "Some Album" -o ~/Music     # MP3 instead
+cd2flac -m -o ~/Music                                  # FLAC instead
 ```
 
 This makes a directory `Some Artist - Some Album` with one file for each track, at
 about 192 kbit/s unless `-b` says otherwise. The bitrate is variable; for MP3 it is
-LAME's nearest quality level (`-V 2`). Track titles come from the disc's CD-TEXT, if
+LAME's nearest quality level (`-V 2`). FLAC has no `-b`. Track titles come from the disc's CD-TEXT, if
 it has any, or from a cue sheet. With `-m` they are looked up at
 [MusicBrainz](https://musicbrainz.org/), which sends it an ID calculated from the
 track positions; nothing goes online otherwise. Without titles the files are named

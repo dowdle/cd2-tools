@@ -14,6 +14,7 @@ rpms/
 .cd2cdi.*
 .cd2opus.*
 .cd2mp3.*
+.cd2flac.*
 *.log
 __pycache__/
 

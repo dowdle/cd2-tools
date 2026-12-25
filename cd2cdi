@@ -18,7 +18,7 @@ import time
 import wave
 
 PROG = "cd2cdi"
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 SECTOR = 2352
 CHUNK = SECTOR * 512
@@ -676,7 +676,7 @@ def parse_args():
                    help="overwrite an existing output file")
     p.add_argument("-h", "--help", action="help", help="show this help and exit")
     p.add_argument("-V", "--version", action="version",
-                   version=f"{PROG} (cdi-tools) {VERSION}", help="show the version and exit")
+                   version=f"{PROG} (cd2-tools) {VERSION}", help="show the version and exit")
     args = p.parse_args()
     if args.name is not None and (not args.name or "/" in args.name
                                   or args.name.startswith(".")):

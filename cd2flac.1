@@ -1,0 +1,165 @@
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.TH CD2FLAC 1 2026-12-24 "cd2-tools 0.7.0" "User Commands"
+.SH NAME
+cd2flac \- rip an audio CD to FLAC files
+.SH SYNOPSIS
+.B cd2flac
+.RI [ OPTION ]...
+.SH DESCRIPTION
+.B cd2flac
+reads an audio CD with
+.BR cdrdao (1),
+or takes an existing CD image, and encodes each track with
+.BR flac (1).
+The files go into a directory for the album, which appears only when all tracks
+are finished.
+It also gets a playlist,
+.IR "ALBUM (FLAC).m3u8" ,
+and the front cover if there is one, which is embedded in each track too.
+.PP
+Track titles come from the CD\-TEXT of the disc, which few discs have, or from the
+cue sheet.
+They can also be looked up online with
+.BR \-\-musicbrainz .
+Without a title, files are named
+.I Track 01.flac
+and so on.
+.SH OPTIONS
+.TP
+.BR \-i ", " \-\-input =\fIPATH\fR
+What to rip (default:
+.IR /dev/sr0 ):
+a drive with an audio CD in it, or a
+.IR .cue ,
+.I .toc
+or
+.I .cdi
+image of one.
+.TP
+.BR \-o ", " \-\-output =\fIDIR\fR
+Where to make the directory for the album (default: the current directory).
+.TP
+.BR \-w ", " \-\-workdir =\fIDIR\fR
+Directory for temporary files (default: the output directory).
+Reading a disc needs up to 950 MB here.
+.TP
+.BR \-n ", " \-\-name =\fINAME\fR
+Name of the directory for the album (default:
+.IR "ARTIST \- ALBUM" ,
+or
+.I Audio_CD
+or the name of the input file if these are not known).
+.TP
+.BR \-m ", " \-\-musicbrainz
+Look up the titles, artists, date, genre and front cover at
+.IR musicbrainz.org ,
+which knows most commercial CDs.
+This sends only an ID calculated from the positions of the tracks.
+The cover comes from its partner, the Cover Art Archive (coverartarchive.org,
+kept by archive.org), which is sent the ID of the album.
+Of several releases with the same disc, the earliest official one is used.
+The genre is the one with the most votes from MusicBrainz users.
+The IDs of the album, artists and recordings are also put in the tags, under the
+names that MusicBrainz Picard uses, for media servers and tagging programs.
+If the disc is not found or the lookup fails, the other titles are used, if any.
+.TP
+.BR \-c ", " \-\-cover =\fIFILE\fR
+Use this JPEG or PNG picture, of up to 10 MiB, as the front cover.
+A smaller one is better, as every track gets a copy.
+.TP
+.BR \-A ", " \-\-artist =\fINAME\fR
+Artist of the album, instead of the one from the disc or cue sheet.
+Tracks with an artist of their own keep it.
+.TP
+.BR \-a ", " \-\-album =\fITITLE\fR
+Title of the album, instead of the one from the disc or cue sheet.
+.TP
+.BR \-g ", " \-\-genre =\fINAME\fR
+Genre of the album, instead of the one from MusicBrainz.
+.TP
+.BR \-F ", " \-\-fast
+Read audio CDs faster, with less error checking.
+Use it for discs in good condition.
+.TP
+.BR \-f ", " \-\-force
+Overwrite existing files.
+Other files in the directory are kept.
+.TP
+.BR \-h ", " \-\-help
+Show a summary of the options and exit.
+.TP
+.BR \-V ", " \-\-version
+Show the version and exit.
+.SH EXIT STATUS
+0 for success, 1 if a step failed, or 2 for invalid usage.
+.SH EXAMPLES
+.SS Rip an audio CD in a drive
+Rip the disc in the default drive:
+.PP
+.EX
+    cd2flac \-o ~/Music
+.EE
+.PP
+Rip a disc in good condition faster, from a second drive:
+.PP
+.EX
+    cd2flac \-i /dev/sr1 \-\-fast \-o ~/Music
+.EE
+.PP
+.SS Convert a CD image
+Use the titles in a cue sheet:
+.PP
+.EX
+    cd2flac \-i album.cue \-o ~/Music
+.EE
+.PP
+Use an image made by cd2cdi, so that the disc need not be read again:
+.PP
+.EX
+    cd2flac \-i ~/cdi/My_Album.cdi \-m \-o ~/Music
+.EE
+.PP
+.SS Set the titles
+Look up the titles online at MusicBrainz:
+.PP
+.EX
+    cd2flac \-\-musicbrainz \-o ~/Music
+.EE
+.PP
+Give the artist and album yourself:
+.PP
+.EX
+    cd2flac \-A "Some Artist" \-a "Some Album" \-o ~/Music
+.EE
+.PP
+.SS Add a cover
+Get the titles and the cover online:
+.PP
+.EX
+    cd2flac \-m \-o ~/Music
+.EE
+.PP
+Use a picture of your own, with titles from the disc or cue sheet:
+.PP
+.EX
+    cd2flac \-\-cover=front.jpg \-o ~/Music
+.EE
+.PP
+.SH NOTES
+FLAC is lossless: the files hold exactly the audio that was read, in about half to
+two thirds of the space.
+There is no bitrate to choose.
+Every file is checked against its source while it is made.
+.PP
+Gaps between tracks are kept, at the end of the track before them.
+Audio hidden before track 1, and data tracks, are left out with a warning.
+.SH COPYRIGHT
+License GPLv3+: GNU GPL version 3 or later.
+This is free software: you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.
+.SH SEE ALSO
+.BR cd2cdi (1),
+.BR cd2opus (1),
+.BR cd2mp3 (1),
+.BR cdrdao (1),
+.BR flac (1)

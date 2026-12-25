@@ -1,8 +1,8 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Tests for cd2opus and cd2mp3. Run: python3 tests/test_cd2opus.py
+"""Tests for cd2opus, cd2mp3 and cd2flac. Run: python3 tests/test_cd2opus.py
 
-Needs opus-tools and lame.
+Needs opus-tools, lame and flac.
 """
 import array
 import contextlib
@@ -150,6 +150,26 @@ class Opus(unittest.TestCase):
             self.assertIn(frame, data)
         self.run_tool("cd2mp3", "-i", self.cue, "-b", "320", status=2)
 
+    def test_flac_is_lossless(self):
+        noise = os.urandom(400 * S)
+        self.put("a.bin", noise)
+        self.run_tool("cd2flac", "-i", self.cue, "-n", "f")
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dir, "f"))),
+                         ["01 - One_Two.flac", "Track 02.flac", "f (FLAC).m3u8"])
+        for file, audio in (("01 - One_Two.flac", noise[:225 * S]),
+                            ("Track 02.flac", noise[225 * S:])):
+            r = subprocess.run(["flac", "-dcs", "--force-raw-format", "--endian=little",
+                                "--sign=signed", os.path.join(self.dir, "f", file)],
+                               capture_output=True, check=True)
+            self.assertEqual(r.stdout, audio)
+        r = subprocess.run(["metaflac", "--export-tags-to=-",
+                            os.path.join(self.dir, "f", "Track 02.flac")],
+                           capture_output=True, text=True, check=True)
+        self.assertEqual(r.stdout.splitlines(), [
+            "TITLE=Track 2", "ARTIST=Guest", "ALBUM=An Album: Live", "TRACKNUMBER=2",
+            "TRACKTOTAL=2", "ALBUMARTIST=The Band"])
+        self.run_tool("cd2flac", "-i", self.cue, "-b", "192", status=2)
+
     def test_disc_id(self):
         """The example from the documentation of libdiscid"""
         starts = [150, 9700, 25887, 39297, 53795, 63735, 77517, 94877, 107270,
@@ -178,7 +198,8 @@ class Opus(unittest.TestCase):
     @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
     def test_cover_file(self):
         picture = self.put("My | cover.png", PICTURE)
-        for tool, file in (("cd2opus", "Track 02.opus"), ("cd2mp3", "Track 02.mp3")):
+        for tool, file in (("cd2opus", "Track 02.opus"), ("cd2mp3", "Track 02.mp3"),
+                           ("cd2flac", "Track 02.flac")):
             self.run_tool(tool, "-i", self.cue, "-n", tool, "-c", picture)
             self.assertEqual(self.pictures(tool, file), PICTURE)
         self.run_tool("cd2opus", "-i", self.cue, "-n", "x", "-c", self.cue, status=1)

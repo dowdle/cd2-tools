@@ -1,4 +1,4 @@
-# bash completion for cd2opus and cd2mp3                    -*- shell-script -*-
+# bash completion for cd2opus, cd2mp3 and cd2flac           -*- shell-script -*-
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 _cd2opus()
@@ -31,9 +31,12 @@ _cd2opus()
     esac
     $split && return
 
-    COMPREPLY=($(compgen -W '--input= --output= --workdir= --name= --bitrate=
+    local bitrate='--bitrate= -b'
+    [[ ${words[0]##*/} == cd2flac ]] && bitrate=
+
+    COMPREPLY=($(compgen -W "$bitrate"' --input= --output= --workdir= --name=
         --artist= --album= --musicbrainz --cover= --genre=
-        --fast --force --help --version -i -o -w -n -b -m -c -A -a -g -F -f -h -V' -- "$cur"))
+        --fast --force --help --version -i -o -w -n -m -c -A -a -g -F -f -h -V' -- "$cur"))
     [[ ${COMPREPLY-} == *= ]] && compopt -o nospace
 } &&
-    complete -F _cd2opus cd2opus cd2mp3
+    complete -F _cd2opus cd2opus cd2mp3 cd2flac
