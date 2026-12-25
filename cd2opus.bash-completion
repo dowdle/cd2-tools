@@ -25,15 +25,15 @@ _cd2opus()
             COMPREPLY=($(compgen -W '65 100 128 160 192 225 245' -- "$cur"))
             return
             ;;
-        -n|--name|-A|--artist|-a|--album|-h|--help|-V|--version)
+        -n|--name|-A|--artist|-a|--album|-g|--genre|-h|--help|-V|--version)
             return
             ;;
     esac
     $split && return
 
     COMPREPLY=($(compgen -W '--input= --output= --workdir= --name= --bitrate=
-        --artist= --album= --musicbrainz --cover=
-        --fast --force --help --version -i -o -w -n -b -m -c -A -a -F -f -h -V' -- "$cur"))
+        --artist= --album= --musicbrainz --cover= --genre=
+        --fast --force --help --version -i -o -w -n -b -m -c -A -a -g -F -f -h -V' -- "$cur"))
     [[ ${COMPREPLY-} == *= ]] && compopt -o nospace
 } &&
     complete -F _cd2opus cd2opus cd2mp3

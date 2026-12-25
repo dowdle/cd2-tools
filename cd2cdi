@@ -18,7 +18,7 @@ import time
 import wave
 
 PROG = "cd2cdi"
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 SECTOR = 2352
 CHUNK = SECTOR * 512

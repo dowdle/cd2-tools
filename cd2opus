@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,16 @@ FORMAT, ENCODER, SUFFIX = (("MP3", "lame", ".mp3") if MP3
 # LAME's variable bitrate levels, and the average bitrate each aims for
 VBR_LEVELS = {245: 0, 225: 1, 190: 2, 175: 3, 165: 4, 130: 5, 115: 6, 100: 7,
               85: 8, 65: 9}
+# The names that MusicBrainz's own tagger, Picard, uses in Opus and in MP3 files.
+# The recording's ID has a special place in MP3 files: see add_recording_id().
+ID_TAGS = {
+    "MUSICBRAINZ_ALBUMID": "MusicBrainz Album Id",
+    "MUSICBRAINZ_ALBUMARTISTID": "MusicBrainz Album Artist Id",
+    "MUSICBRAINZ_ARTISTID": "MusicBrainz Artist Id",
+    "MUSICBRAINZ_RELEASEGROUPID": "MusicBrainz Release Group Id",
+    "MUSICBRAINZ_RELEASETRACKID": "MusicBrainz Release Track Id",
+    "MUSICBRAINZ_DISCID": "MusicBrainz Disc Id",
+}
 LOWEST, HIGHEST = (65, 245) if MP3 else (12, 510)
 Error, say, warn = cd.Error, cd.say, cd.warn
 
@@ -164,13 +175,30 @@ def credit(entry):
                    for part in entry.get("artist-credit") or [])
 
 
+def artist_ids(entry):
+    return [part["artist"]["id"] for part in entry.get("artist-credit") or []
+            if (part.get("artist") or {}).get("id")]
+
+
+def best_genre(release):
+    """Return the genre with the most votes, preferring those for the album."""
+    artists = [part.get("artist") for part in release.get("artist-credit") or []]
+    for entry in (release.get("release-group"), release, *artists):
+        genres = (entry or {}).get("genres")
+        if genres:
+            name = max(genres, key=lambda g: g.get("count", 0))["name"]
+            return re.sub(r"(?<![\w'\u2019])[a-z]", lambda m: m[0].upper(), name)
+    return ""
+
+
 def look_up(tracks):
     """Return titles as read_titles() does, from MusicBrainz, or None."""
     disc = disc_id(tracks)
     say(f"Looking up disc {disc} at MusicBrainz")
     try:
         reply = json.loads(fetch(f"https://musicbrainz.org/ws/2/discid/{disc}"
-                      "?fmt=json&inc=recordings+artist-credits&cdstubs=no") or "{}")
+                      "?fmt=json&inc=recordings+artist-credits"
+                                 "+release-groups+genres&cdstubs=no") or "{}")
         found = []
         for release in reply.get("releases") or []:
             for medium in release.get("media") or []:
@@ -181,9 +209,16 @@ def look_up(tracks):
             return None
         # The same disc is often listed for several countries and years.
         release, medium = min(found, key=lambda f: (
-            f[0].get("status") != "Official", f[0].get("date") or "9999"))
+            f[0].get("status") != "Official",
+            (f[0].get("date") or "9999") + "-99"))      # so 1991-09-24 is before 1991
         album = {"title": release["title"], "performer": credit(release),
-                 "date": release.get("date") or ""}
+                 "date": release.get("date") or "",
+                 "genre": best_genre(release),
+                 "ids": {"MUSICBRAINZ_ALBUMID": release["id"],
+                         "MUSICBRAINZ_ALBUMARTISTID": artist_ids(release),
+                         "MUSICBRAINZ_RELEASEGROUPID":
+                             (release.get("release-group") or {}).get("id"),
+                         "MUSICBRAINZ_DISCID": disc}}
         if len(release["media"]) > 1:
             album["disc"] = medium["position"]
             album["discs"] = len(release["media"])
@@ -194,7 +229,11 @@ def look_up(tracks):
         titles = [album] + [{} for _ in tracks]
         for t in medium.get("tracks") or []:
             if 0 < t["position"] < len(titles):
-                titles[t["position"]] = {"title": t["title"], "performer": credit(t)}
+                titles[t["position"]] = {
+                    "title": t["title"], "performer": credit(t),
+                    "ids": {"MUSICBRAINZ_ARTISTID": artist_ids(t),
+                            "MUSICBRAINZ_TRACKID": (t.get("recording") or {}).get("id"),
+                            "MUSICBRAINZ_RELEASETRACKID": t.get("id")}}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         warn(f"the MusicBrainz lookup failed ({e}); using other titles, if any")
         return None
@@ -272,8 +311,9 @@ def file_name(text):
 def opus_command(path, bitrate, tags, cover):
     command = ["opusenc", "--quiet", "--raw", "--raw-rate", "44100",
                "--bitrate", str(bitrate)]
-    for key, value in tags.items():
-        command += ["--comment", f"{key}={value}"]
+    for key, values in tags.items():
+        for value in values if isinstance(values, list) else [values]:
+            command += ["--comment", f"{key}={value}"]
     if cover:
         command += ["--picture", f"3||||{cover}"]
     return command + ["-", path]
@@ -288,6 +328,13 @@ def mp3_command(path, bitrate, tags, cover):
         if key in tags:
             command += [option, tags[key]]
     command += ["--tn", f"{tags['TRACKNUMBER']}/{tags['TRACKTOTAL']}"]
+    if "GENRE" in tags:
+        command += ["--tg", tags["GENRE"]]
+    for key, name in ID_TAGS.items():
+        if key in tags:
+            value = tags[key]
+            command += ["--tv", f"TXXX={name}="
+                        + ("/".join(value) if isinstance(value, list) else value)]
     if "DATE" in tags:
         command += ["--ty", tags["DATE"][:4]]
     if "DISCNUMBER" in tags:
@@ -297,6 +344,24 @@ def mp3_command(path, bitrate, tags, cover):
     if cover:
         command += ["--ti", cover]
     return command + ["-", path]
+
+
+def add_recording_id(path, recording):
+    """Add MusicBrainz's ID of the recording to an MP3 file, which LAME cannot."""
+    body = b"http://musicbrainz.org\0" + recording.encode("ascii")
+    frame = b"UFID" + struct.pack(">IH", len(body), 0) + body
+    with open(path, "rb") as f:
+        data = f.read()
+    # Only an ID3v2.3 tag without extras, as LAME writes it
+    if data[:6] != b"ID3\3\0\0":
+        raise Error("lame wrote an unexpected kind of tag")
+    size = 0
+    for byte in data[6:10]:                         # 7 bits in each
+        size = size << 7 | byte
+    size += len(frame)
+    header = data[:6] + bytes(size >> shift & 127 for shift in (21, 14, 7, 0))
+    with open(path, "wb") as f:
+        f.write(header + frame + data[10:])
 
 
 def encode(track, path, bitrate, tags, cover):
@@ -320,6 +385,8 @@ def encode(track, path, bitrate, tags, cover):
             log.seek(0)
             text = log.read().decode("utf-8", "replace").strip()
             raise Error(f"{ENCODER} failed: {text or child.returncode}")
+    if MP3 and "MUSICBRAINZ_TRACKID" in tags:
+        add_recording_id(path, tags["MUSICBRAINZ_TRACKID"])
 
 
 def convert(args):
@@ -395,9 +462,15 @@ def convert(args):
             tags = [("TITLE", title or f"Track {number}"), ("ARTIST", performer),
                     ("ALBUM", album), ("TRACKNUMBER", str(number)),
                     ("TRACKTOTAL", str(len(tracks))),
+                    ("GENRE", args.genre or titles[0].get("genre", "")),
                     ("DATE", titles[0].get("date", "")),
                     ("DISCNUMBER", str(titles[0].get("disc", ""))),
                     ("DISCTOTAL", str(titles[0].get("discs", "")))]
+            # The IDs would be wrong for an artist given by the user.
+            ids = {**titles[0].get("ids", {}), **titles[number].get("ids", {})}
+            if args.artist:
+                ids.pop("MUSICBRAINZ_ALBUMARTISTID", None)
+            tags += ids.items()
             if artist and performer != artist:
                 tags.append(("ALBUMARTIST", artist))
             base = (f"{number:02} - {file_name(title)}" if file_name(title)
@@ -456,6 +529,7 @@ def parse_args():
                    help="use this JPEG or PNG picture as the cover")
     p.add_argument("-A", "--artist", metavar="NAME", help="artist of the album")
     p.add_argument("-a", "--album", metavar="TITLE", help="title of the album")
+    p.add_argument("-g", "--genre", metavar="NAME", help="genre of the album")
     p.add_argument("-F", "--fast", action="store_true",
                    help="read audio CDs faster, with less error checking")
     p.add_argument("-f", "--force", action="store_true",

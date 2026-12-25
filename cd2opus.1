@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH CD2OPUS 1 2026-12-24 "cdi-tools 0.5.0" "User Commands"
+.TH CD2OPUS 1 2026-12-24 "cdi-tools 0.6.0" "User Commands"
 .SH NAME
 cd2opus \- rip an audio CD to Opus files
 .SH SYNOPSIS
@@ -55,13 +55,16 @@ Target bitrate in kbit/s, from 12 to 510 (default: 192).
 The bitrate varies with the music, so files can be somewhat larger or smaller.
 .TP
 .BR \-m ", " \-\-musicbrainz
-Look up the titles, artists, date and front cover at
+Look up the titles, artists, date, genre and front cover at
 .IR musicbrainz.org ,
 which knows most commercial CDs.
 This sends only an ID calculated from the positions of the tracks.
 The cover comes from its partner, the Cover Art Archive (coverartarchive.org,
 kept by archive.org), which is sent the ID of the album.
 Of several releases with the same disc, the earliest official one is used.
+The genre is the one with the most votes from MusicBrainz users.
+The IDs of the album, artists and recordings are also put in the tags, under the
+names that MusicBrainz Picard uses, for media servers and tagging programs.
 If the disc is not found or the lookup fails, the other titles are used, if any.
 .TP
 .BR \-c ", " \-\-cover =\fIFILE\fR
@@ -74,6 +77,9 @@ Tracks with an artist of their own keep it.
 .TP
 .BR \-a ", " \-\-album =\fITITLE\fR
 Title of the album, instead of the one from the disc or cue sheet.
+.TP
+.BR \-g ", " \-\-genre =\fINAME\fR
+Genre of the album, instead of the one from MusicBrainz.
 .TP
 .BR \-F ", " \-\-fast
 Read audio CDs faster, with less error checking.

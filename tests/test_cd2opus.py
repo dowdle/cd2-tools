@@ -49,6 +49,12 @@ def tone(hertz, frames):
     return a.tobytes()
 
 
+def split16(data):
+    """Split a pair of UTF-16 strings at the null character between them."""
+    at = next(n for n in range(0, len(data), 2) if data[n:n + 2] == b"\0\0")
+    return data[:at], data[at + 2:]
+
+
 class Opus(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -178,13 +184,13 @@ class Opus(unittest.TestCase):
         self.run_tool("cd2opus", "-i", self.cue, "-n", "x", "-c", self.cue, status=1)
         self.assertFalse(os.path.exists(os.path.join(self.dir, "x")))
 
-    def look_up(self, fetch):
+    def look_up(self, fetch, *more):
         class Out(io.StringIO):
             def reconfigure(self, **_):
                 pass
         old = rip.fetch, sys.argv
         rip.fetch = fetch
-        sys.argv = ["cd2opus", "-i", self.cue, "-o", self.dir, "-m"]
+        sys.argv = ["cd2opus", "-i", self.cue, "-o", self.dir, "-m", *more]
         try:
             with contextlib.redirect_stdout(Out()), contextlib.redirect_stderr(Out()) as err:
                 self.assertEqual(rip.main(), 0, err.getvalue())
@@ -198,22 +204,30 @@ class Opus(unittest.TestCase):
         def fetch(url):
             if "coverartarchive" in url:
                 asked.append(url.split("/")[-2])
-                return b"" if len(asked) == 1 else PICTURE
+                return PICTURE if "/release/b/" in url else b""
             disc = url.split("/")[-1].split("?")[0]
-            tracks = [{"position": n, "title": f"T{n}", "artist-credit": [
-                {"name": "A", "joinphrase": " & "}, {"name": "B", "joinphrase": ""}]}
+            tracks = [{"position": n, "title": f"T{n}", "id": f"track{n}",
+                       "recording": {"id": f"recording{n}"}, "artist-credit": [
+                {"name": "A", "joinphrase": " & ", "artist": {"id": "ida"}},
+                {"name": "B", "joinphrase": "", "artist": {"id": "idb"}}]}
                 for n in (1, 2)]
             media = [{"position": 1, "discs": [{"id": "other"}], "tracks": []},
                      {"position": 2, "discs": [{"id": disc}], "tracks": tracks}]
-            common = {"status": "Official", "artist-credit": [{"name": "A"}], "media": media,
+            common = {"status": "Official", "artist-credit": [
+                {"name": "A", "artist": {"id": "ida"}}],
+                      "release-group": {"id": "group", "genres": [
+                          {"name": "pop", "count": 2},
+                          {"name": "drum'n'bass r&b", "count": 9}]}, "media": media,
                       "cover-art-archive": {"front": True}}
             return json.dumps({"releases": [
                 {"id": "c", "title": "Late", "date": "2001", **common},
                 {"id": "b", "title": "First", "date": "1999", **common},
+                {"id": "d", "title": "First", "date": "1994", **common},
                 {"id": "a", "title": "First", "date": "1994-05-01", **common}]})
         self.look_up(fetch)
+        self.check_ids_in_mp3(fetch)
         album = "A - First (Disc 2)"
-        self.assertEqual(asked, ["a", "b"])
+        self.assertEqual(asked[:2], ["a", "b"])
         if shutil.which("ffmpeg"):
             self.assertEqual(self.pictures(album, "01 - T1.opus"), PICTURE)
         self.check_audio(album, "01 - T1.opus", "02 - T2.opus")
@@ -221,6 +235,39 @@ class Opus(unittest.TestCase):
         self.assertEqual([tags[k] for k in ("TITLE", "ARTIST", "ALBUMARTIST", "DATE",
                                             "DISCNUMBER", "DISCTOTAL")],
                          ["T2", "A & B", "A", "1994-05-01", "2", "2"])
+        self.assertEqual({k: v for k, v in tags.items() if "MUSICB" in k or k == "GENRE"}, {
+            "GENRE": "Drum'n'bass R&B", "MUSICBRAINZ_ALBUMID": "a",
+            "MUSICBRAINZ_ALBUMARTISTID": "ida", "MUSICBRAINZ_RELEASEGROUPID": "group",
+            "MUSICBRAINZ_ARTISTID": "idb",              # the second of two
+            "MUSICBRAINZ_TRACKID": "recording2", "MUSICBRAINZ_RELEASETRACKID": "track2",
+            "MUSICBRAINZ_DISCID": tags["MUSICBRAINZ_DISCID"]})
+
+    def check_ids_in_mp3(self, fetch):
+        old = rip.MP3, rip.ENCODER, rip.SUFFIX, rip.FORMAT
+        rip.MP3, rip.ENCODER, rip.SUFFIX, rip.FORMAT = True, "lame", ".mp3", "MP3"
+        try:
+            self.look_up(fetch, "-n", "mp3", "-g", "Mine")
+        finally:
+            rip.MP3, rip.ENCODER, rip.SUFFIX, rip.FORMAT = old
+        path = os.path.join(self.dir, "mp3", "02 - T2.mp3")
+        with open(path, "rb") as f:
+            data = f.read()
+        size = sum((b & 127) << s for b, s in zip(data[6:10], (21, 14, 7, 0)))
+        frames, at = {}, 10
+        while at < 10 + size and data[at]:
+            length = int.from_bytes(data[at + 4:at + 8], "big")
+            frames.setdefault(data[at:at + 4].decode(), []).append(data[at + 10:at + 10 + length])
+            at += 10 + length
+        self.assertEqual(at, 10 + size)
+        self.assertEqual(data[at], 0xFF)                # the audio follows
+        self.assertEqual(frames["UFID"], [b"http://musicbrainz.org\0recording2"])
+        texts = dict([p.decode("utf-16") for p in split16(f[1:])] for f in frames["TXXX"])
+        self.assertEqual(texts["MusicBrainz Album Id"], "a")
+        self.assertEqual(texts["MusicBrainz Artist Id"], "ida/idb")
+        self.assertEqual(texts["MusicBrainz Release Track Id"], "track2")
+        self.assertEqual(frames["TCON"][0][1:].decode("utf-16"), "Mine")
+        self.assertEqual(len(frames["APIC"]), 1)
+        subprocess.run(["lame", "--quiet", "--decode", path, "/dev/null"], check=True)
 
     def test_musicbrainz_failures_keep_other_titles(self):
         def offline(url):

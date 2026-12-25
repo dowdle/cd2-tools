@@ -65,7 +65,8 @@ track positions; nothing goes online otherwise. Without titles the files are nam
 
 The directory also gets a playlist (`.m3u8`). With `-m`, the front cover comes from
 the [Cover Art Archive](https://coverartarchive.org/); `-c front.jpg` uses a picture
-of your own. It is saved as `cover.jpg` or `cover.png` and embedded in each track.
+of your own. `-m` also adds the genre and the MusicBrainz IDs that media servers use
+to the tags. The cover is saved as `cover.jpg` or `cover.png` and embedded in each track.
 
 ## The format
 
