@@ -170,6 +170,26 @@ class Opus(unittest.TestCase):
             "TRACKTOTAL=2", "ALBUMARTIST=The Band"])
         self.run_tool("cd2flac", "-i", self.cue, "-b", "192", status=2)
 
+    def test_formats_share_a_directory(self):
+        for tool in ("cd2opus", "cd2mp3", "cd2flac"):
+            self.run_tool(tool, "-i", self.cue)
+            self.assertIn("already has", self.run_tool(tool, "-i", self.cue, status=1))
+        self.assertEqual(len(os.listdir(os.path.join(self.dir, "The Band - An Album_ Live"))), 9)
+
+    def test_finished_rip_is_kept(self):
+        """A drive's disc must not be read in vain because of an old directory."""
+        self.put("image.bin", bytes(150 * S))
+        toc = self.put("image.toc", b'CD_DA\nTRACK AUDIO\nFILE "image.bin" 0 00:02:00\n')
+        old = rip.cd.check_disc, rip.cd.rip_cd
+        rip.cd.check_disc, rip.cd.rip_cd = lambda device: None, lambda *_: toc
+        try:
+            for name in ("Audio_CD", "Audio_CD (2)", "Audio_CD (3)"):
+                self.look_up(lambda url: b"", "-i", "/dev/null")
+                self.assertEqual(sorted(os.listdir(os.path.join(self.dir, name))),
+                                 [name + " (Opus).m3u8", "Track 01.opus"])
+        finally:
+            rip.cd.check_disc, rip.cd.rip_cd = old
+
     def test_disc_id(self):
         """The example from the documentation of libdiscid"""
         starts = [150, 9700, 25887, 39297, 53795, 63735, 77517, 94877, 107270,

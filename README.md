@@ -75,6 +75,8 @@ it has any, or from a cue sheet. With `-m` they are looked up at
 track positions; nothing goes online otherwise. Without titles the files are named
 `Track 01.opus` and so on.
 
+All formats can share a directory.
+
 The directory also gets a playlist (`.m3u8`). With `-m`, the front cover comes from
 the [Cover Art Archive](https://coverartarchive.org/); `-c front.jpg` uses a picture
 of your own. `-m` also adds the genre and the MusicBrainz IDs that media servers use

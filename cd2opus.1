@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH CD2OPUS 1 2026-12-24 "cd2-tools 0.7.0" "User Commands"
+.TH CD2OPUS 1 2026-12-24 "cd2-tools 0.7.1" "User Commands"
 .SH NAME
 cd2opus \- rip an audio CD to Opus files
 .SH SYNOPSIS
@@ -86,8 +86,12 @@ Read audio CDs faster, with less error checking.
 Use it for discs in good condition.
 .TP
 .BR \-f ", " \-\-force
-Overwrite existing files.
+Overwrite existing Opus files of the album, and its cover.
 Other files in the directory are kept.
+This is not needed if the directory only has files of other formats.
+Without it, a disc whose directory already has Opus files goes into a new one, such
+as
+.IR "ARTIST \- ALBUM (2)" .
 .TP
 .BR \-h ", " \-\-help
 Show a summary of the options and exit.

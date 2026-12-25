@@ -1,5 +1,5 @@
 Name:           cd2-tools
-Version:        0.7.0
+Version:        0.7.1
 Release:        1%{?dist}
 Summary:        Convert CDs to Opus, MP3, FLAC, or CDI images for MiSTer
 

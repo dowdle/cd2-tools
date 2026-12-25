@@ -414,6 +414,13 @@ def encode(track, path, bitrate, tags, cover):
         add_recording_id(path, tags["MUSICBRAINZ_TRACKID"])
 
 
+def is_taken(directory):
+    """Tell if a directory has files of this format; others do not matter."""
+    return os.path.lexists(directory) and (
+        not os.path.isdir(directory)
+        or any(name.lower().endswith(SUFFIX) for name in os.listdir(directory)))
+
+
 def convert(args):
     source = args.input
     for command in (ENCODER, "cdrdao"):
@@ -432,9 +439,9 @@ def convert(args):
                 raise Error(f"{args.cover} is not a JPEG or PNG picture")
     if not drive and args.fast:
         warn("--fast only affects discs in a drive")
-    if args.name and os.path.exists(os.path.join(args.output, args.name)) and not args.force:
-        raise Error(f"{os.path.join(args.output, args.name)} already exists"
-                    " (use --force to overwrite)")
+    if args.name and is_taken(os.path.join(args.output, args.name)) and not args.force:
+        raise Error(f"{os.path.join(args.output, args.name)} already has {FORMAT}"
+                    " files (use --force to overwrite)")
 
     os.makedirs(args.output, exist_ok=True)
     workdir = args.workdir or args.output
@@ -473,9 +480,16 @@ def convert(args):
                 name += f" (Disc {titles[0]['disc']})"
             name = file_name(name)
         target = os.path.join(args.output, name or "Audio_CD")
-        if os.path.exists(target) and not args.force:
-            raise Error(f"{target} already exists (use --name to choose another"
-                        " name, or --force to overwrite)")
+        if is_taken(target) and not args.force:
+            if not drive:
+                raise Error(f"{target} already has {FORMAT} files (use --name to"
+                            " choose another name, or --force to overwrite)")
+            # Reading the disc took long, so do not let that be for nothing.
+            old, number = target, 2
+            while is_taken(target):
+                target = f"{old} ({number})"
+                number += 1
+            warn(f"{old} already has {FORMAT} files; using {target}")
 
         jobs = []
         for number, track in enumerate(tracks, 1):
@@ -525,7 +539,10 @@ def convert(args):
         write_playlist(os.path.join(new, f"{os.path.basename(target)} ({FORMAT}).m3u8"), jobs)
         os.makedirs(target, exist_ok=True)
         for file in os.listdir(new):
-            os.replace(os.path.join(new, file), os.path.join(target, file))
+            place = os.path.join(target, file)
+            if file.startswith("cover.") and os.path.exists(place) and not args.force:
+                continue
+            os.replace(os.path.join(new, file), place)
     say(f"{FORMAT} files: {target}")
     return 0
 
