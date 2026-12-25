@@ -5,8 +5,13 @@
 Needs opus-tools and lame.
 """
 import array
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +20,10 @@ import wave
 
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 S = 2352
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("cd2opus", os.path.join(TOP, "cd2opus"))
+rip = importlib.util.module_from_spec(importlib.util.spec_from_loader("cd2opus", loader))
+loader.exec_module(rip)
 
 
 def tone(hertz, frames):
@@ -117,6 +126,65 @@ class Opus(unittest.TestCase):
         for frame in (b"TIT2", b"TPE1", b"TPE2", b"TALB", b"TRCK"):
             self.assertIn(frame, data)
         self.run_tool("cd2mp3", "-i", self.cue, "-b", "320", status=2)
+
+    def test_disc_id(self):
+        """The example from the documentation of libdiscid"""
+        starts = [150, 9700, 25887, 39297, 53795, 63735, 77517, 94877, 107270,
+                  123552, 135522, 148422, 161197, 174790, 192022, 205545, 218010,
+                  228700, 239590, 255470, 266932, 288750, 303602]
+        tracks = []
+        for start, end in zip(starts, starts[1:]):
+            t = rip.cd.Track(1)
+            t.start, t.parts = start, [(None, 0, end - start)]
+            tracks.append(t)
+        tracks[0].start, tracks[0].pregap = 0, 150
+        tracks[0].parts.append((None, 0, 150))
+        self.assertEqual(rip.disc_id(tracks), "xUp1F2NkfP8s8jaeFn_Av3jNEI4-")
+        extra = rip.cd.Track(2, 1)                      # an enhanced CD
+        self.assertEqual(rip.disc_id(tracks + [extra]), "xUp1F2NkfP8s8jaeFn_Av3jNEI4-")
+
+    def look_up(self, fetch):
+        class Out(io.StringIO):
+            def reconfigure(self, **_):
+                pass
+        old = rip.fetch, sys.argv
+        rip.fetch = fetch
+        sys.argv = ["cd2opus", "-i", self.cue, "-o", self.dir, "-m"]
+        try:
+            with contextlib.redirect_stdout(Out()), contextlib.redirect_stderr(Out()) as err:
+                self.assertEqual(rip.main(), 0, err.getvalue())
+            return err.getvalue()
+        finally:
+            rip.fetch, sys.argv = old
+
+    def test_musicbrainz(self):
+        def fetch(url):
+            disc = url.split("/")[-1].split("?")[0]
+            tracks = [{"position": n, "title": f"T{n}", "artist-credit": [
+                {"name": "A", "joinphrase": " & "}, {"name": "B", "joinphrase": ""}]}
+                for n in (1, 2)]
+            media = [{"position": 1, "discs": [{"id": "other"}], "tracks": []},
+                     {"position": 2, "discs": [{"id": disc}], "tracks": tracks}]
+            common = {"status": "Official", "artist-credit": [{"name": "A"}], "media": media}
+            return {"releases": [{"title": "Late", "date": "2001", **common},
+                                 {"title": "First", "date": "1994-05-01", **common}]}
+        self.look_up(fetch)
+        album = "A - First (Disc 2)"
+        self.check_audio(album, "01 - T1.opus", "02 - T2.opus")
+        tags = self.tags(album, "02 - T2.opus")
+        self.assertEqual([tags[k] for k in ("TITLE", "ARTIST", "ALBUMARTIST", "DATE",
+                                            "DISCNUMBER", "DISCTOTAL")],
+                         ["T2", "A & B", "A", "1994-05-01", "2", "2"])
+
+    def test_musicbrainz_failures_keep_other_titles(self):
+        def offline(url):
+            raise OSError("no network")
+        for fetch, text in ((offline, "no network"), (lambda url: {}, "does not know"),
+                            (lambda url: {"releases": [3]}, "failed")):
+            self.assertIn(text, self.look_up(fetch))
+            album = os.path.join(self.dir, "The Band - An Album_ Live")
+            self.assertEqual(len(os.listdir(album)), 2)
+            shutil.rmtree(album)
 
     def test_toc_titles(self):
         data = bytearray(tone(441, 150) + tone(882, 225))

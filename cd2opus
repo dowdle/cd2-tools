@@ -3,9 +3,12 @@
 # The name it is started by selects the format. Discs are read by cd2cdi's code.
 # SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
+import base64
 import concurrent.futures
+import hashlib
 import importlib.machinery
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -13,6 +16,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
+import urllib.request
 
 sys.dont_write_bytecode = True
 _path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "cd2cdi")
@@ -62,6 +68,7 @@ def read_cdi(path):
     for t in found:
         track = cd.Track(t["session"], t["mode"])
         track.pregap = t["pregap"]
+        track.start = t["start"]
         track.parts = [(source, t["position"] // cd.SECTOR, t["total"])]
         tracks.append(track)
     return tracks
@@ -120,6 +127,81 @@ def read_titles(path):
     return found
 
 
+def disc_id(tracks):
+    """Return the MusicBrainz ID of a disc: a hash of its track positions."""
+    tracks = [t for t in tracks if t.session == 1]
+    while tracks and tracks[-1].mode:
+        tracks.pop()
+    if not tracks:
+        raise Error("there are no audio tracks")
+    end = tracks[-1].start + tracks[-1].total
+    starts = [t.start + t.pregap for t in tracks]
+    text = f"01{len(tracks):02X}" + "".join(
+        f"{at:08X}" for at in [end, *starts] + [0] * (99 - len(starts)))
+    digest = base64.b64encode(hashlib.sha1(text.encode()).digest(), b"._")
+    return digest.decode().replace("=", "-")
+
+
+def fetch(url):
+    request = urllib.request.Request(
+        url, headers={"User-Agent": f"cdi-tools/{cd.VERSION}"})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=20) as reply:
+                return json.load(reply)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return {}
+            if e.code != 503 or attempt == 2:       # 503: the server is busy
+                raise
+            time.sleep(2)
+
+
+def credit(entry):
+    return "".join(part.get("name", "") + part.get("joinphrase", "")
+                   for part in entry.get("artist-credit") or [])
+
+
+def look_up(tracks):
+    """Return titles as read_titles() does, from MusicBrainz, or None."""
+    disc = disc_id(tracks)
+    say(f"Looking up disc {disc} at MusicBrainz")
+    try:
+        reply = fetch(f"https://musicbrainz.org/ws/2/discid/{disc}"
+                      "?fmt=json&inc=recordings+artist-credits&cdstubs=no")
+        found = []
+        for release in reply.get("releases") or []:
+            for medium in release.get("media") or []:
+                if any(d["id"] == disc for d in medium.get("discs") or []):
+                    found.append((release, medium))
+        if not found:
+            warn("MusicBrainz does not know this disc; using other titles, if any")
+            return None
+        # The same disc is often listed for several countries and years.
+        release, medium = min(found, key=lambda f: (
+            f[0].get("status") != "Official", f[0].get("date") or "9999"))
+        album = {"title": release["title"], "performer": credit(release),
+                 "date": release.get("date") or ""}
+        if len(release["media"]) > 1:
+            album["disc"] = medium["position"]
+            album["discs"] = len(release["media"])
+        titles = [album] + [{} for _ in tracks]
+        for t in medium.get("tracks") or []:
+            if 0 < t["position"] < len(titles):
+                titles[t["position"]] = {"title": t["title"], "performer": credit(t)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        warn(f"the MusicBrainz lookup failed ({e}); using other titles, if any")
+        return None
+    say(f"Found: {album['performer']} - {album['title']}"
+        + (f" ({album['date'][:4]})" if album["date"] else "")
+        + (f", disc {album['disc']} of {album['discs']}" if "disc" in album else ""))
+    others = {(credit(r), r["title"]) for r, _ in found} - {
+        (album["performer"], album["title"])}
+    for performer, title in sorted(others):
+        print(f"    Also listed as: {performer} - {title}")
+    return titles
+
+
 def file_name(text):
     """Make a title safe as a file name, also for Windows and exFAT cards."""
     text = re.sub(r'[/\\:*?"<>|\x00-\x1f]+', "_", text).strip(" .")
@@ -147,6 +229,10 @@ def mp3_command(path, bitrate, tags):
         if key in tags:
             command += [option, tags[key]]
     command += ["--tn", f"{tags['TRACKNUMBER']}/{tags['TRACKTOTAL']}"]
+    if "DATE" in tags:
+        command += ["--ty", tags["DATE"][:4]]
+    if "DISCNUMBER" in tags:
+        command += ["--tv", f"TPOS={tags['DISCNUMBER']}/{tags['DISCTOTAL']}"]
     if "ALBUMARTIST" in tags:
         command += ["--tv", f"TPE2={tags['ALBUMARTIST']}"]
     return command + ["-", path]
@@ -216,12 +302,19 @@ def convert(args):
         if tracks[0].pregap - cd.PREGAP >= HIDDEN:
             warn(f"{cd.msf(tracks[0].pregap - cd.PREGAP)} before track 1 is left out")
 
+        if args.musicbrainz:
+            titles = look_up(tracks) or titles
         titles += [{} for _ in range(len(tracks) + 1 - len(titles))]
         artist = args.artist or titles[0].get("performer", "")
         album = args.album or titles[0].get("title", "")
-        name = args.name or file_name(
-            f"{artist} - {album}" if artist and album else album or
-            ("Audio_CD" if drive else os.path.splitext(os.path.basename(source))[0]))
+        name = args.name
+        if not name:
+            name = (f"{artist} - {album}" if artist and album else album or
+                    ("Audio_CD" if drive
+                     else os.path.splitext(os.path.basename(source))[0]))
+            if "disc" in titles[0]:
+                name += f" (Disc {titles[0]['disc']})"
+            name = file_name(name)
         target = os.path.join(args.output, name or "Audio_CD")
         if os.path.exists(target) and not args.force:
             raise Error(f"{target} already exists (use --name to choose another"
@@ -236,7 +329,10 @@ def convert(args):
             performer = titles[number].get("performer") or artist
             tags = [("TITLE", title or f"Track {number}"), ("ARTIST", performer),
                     ("ALBUM", album), ("TRACKNUMBER", str(number)),
-                    ("TRACKTOTAL", str(len(tracks)))]
+                    ("TRACKTOTAL", str(len(tracks))),
+                    ("DATE", titles[0].get("date", "")),
+                    ("DISCNUMBER", str(titles[0].get("disc", ""))),
+                    ("DISCTOTAL", str(titles[0].get("discs", "")))]
             if artist and performer != artist:
                 tags.append(("ALBUMARTIST", artist))
             base = (f"{number:02} - {file_name(title)}" if file_name(title)
@@ -286,6 +382,8 @@ def parse_args():
     p.add_argument("-b", "--bitrate", metavar="KBITS", type=int, default=192,
                    help=f"average bitrate in kbit/s, {LOWEST} to {HIGHEST}"
                         " (default: 192)")
+    p.add_argument("-m", "--musicbrainz", action="store_true",
+                   help="look up the titles online at musicbrainz.org")
     p.add_argument("-A", "--artist", metavar="NAME", help="artist of the album")
     p.add_argument("-a", "--album", metavar="TITLE", help="title of the album")
     p.add_argument("-F", "--fast", action="store_true",

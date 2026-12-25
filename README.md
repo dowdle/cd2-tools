@@ -50,6 +50,7 @@ See `man cd2cdi` for all options and troubleshooting.
 
 ```bash
 cd2opus -A "Some Artist" -a "Some Album" -o ~/Music    # the CD in /dev/sr0
+cd2opus -m -o ~/Music                                  # look up the titles
 cd2opus -i album.cdi -b 128 -o ~/Music                 # from an image
 cd2mp3 -A "Some Artist" -a "Some Album" -o ~/Music     # MP3 instead
 ```
@@ -57,8 +58,10 @@ cd2mp3 -A "Some Artist" -a "Some Album" -o ~/Music     # MP3 instead
 This makes a directory `Some Artist - Some Album` with one file for each track, at
 about 192 kbit/s unless `-b` says otherwise. The bitrate is variable; for MP3 it is
 LAME's nearest quality level (`-V 2`). Track titles come from the disc's CD-TEXT, if
-it has any, or from a cue sheet; nothing is looked up online. Otherwise the files
-are named `Track 01.opus` and so on.
+it has any, or from a cue sheet. With `-m` they are looked up at
+[MusicBrainz](https://musicbrainz.org/), which sends it an ID calculated from the
+track positions; nothing goes online otherwise. Without titles the files are named
+`Track 01.opus` and so on.
 
 ## The format
 

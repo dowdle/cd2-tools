@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH CD2MP3 1 2026-12-24 "cdi-tools 0.3.0" "User Commands"
+.TH CD2MP3 1 2026-12-24 "cdi-tools 0.4.0" "User Commands"
 .SH NAME
 cd2mp3 \- rip an audio CD to MP3 files
 .SH SYNOPSIS
@@ -16,7 +16,8 @@ are finished.
 .PP
 Track titles come from the CD\-TEXT of the disc, which few discs have, or from the
 cue sheet.
-Nothing is looked up online.
+They can also be looked up online with
+.BR \-\-musicbrainz .
 Without a title, files are named
 .I Track 01.mp3
 and so on.
@@ -54,6 +55,14 @@ levels: the default is
 which averages about 190 kbit/s.
 The real average depends on the music.
 .TP
+.BR \-m ", " \-\-musicbrainz
+Look up the titles, artists and date at
+.IR musicbrainz.org ,
+which knows most commercial CDs.
+This sends only an ID calculated from the positions of the tracks.
+Of several releases with the same disc, the earliest official one is used.
+If the disc is not found or the lookup fails, the other titles are used, if any.
+.TP
 .BR \-A ", " \-\-artist =\fINAME\fR
 Artist of the album, instead of the one from the disc or cue sheet.
 Tracks with an artist of their own keep it.
@@ -77,10 +86,58 @@ Show the version and exit.
 .SH EXIT STATUS
 0 for success, 1 if a step failed, or 2 for invalid usage.
 .SH EXAMPLES
+.SS Rip an audio CD in a drive
+Rip the disc in the default drive:
+.PP
 .EX
-cd2mp3 \-A "Some Artist" \-a "Some Album" \-o ~/Music
-cd2mp3 \-i album.cdi \-b 128 \-o ~/Music
+    cd2mp3 \-o ~/Music
 .EE
+.PP
+Rip a disc in good condition faster, from a second drive:
+.PP
+.EX
+    cd2mp3 \-i /dev/sr1 \-\-fast \-o ~/Music
+.EE
+.PP
+.SS Convert a CD image
+Use the titles in a cue sheet:
+.PP
+.EX
+    cd2mp3 \-i album.cue \-o ~/Music
+.EE
+.PP
+Use an image made by cd2cdi, so that the disc need not be read again:
+.PP
+.EX
+    cd2mp3 \-i ~/cdi/My_Album.cdi \-m \-o ~/Music
+.EE
+.PP
+.SS Set the titles
+Look up the titles online at MusicBrainz:
+.PP
+.EX
+    cd2mp3 \-\-musicbrainz \-o ~/Music
+.EE
+.PP
+Give the artist and album yourself:
+.PP
+.EX
+    cd2mp3 \-A "Some Artist" \-a "Some Album" \-o ~/Music
+.EE
+.PP
+.SS Choose the bitrate
+Make smaller files:
+.PP
+.EX
+    cd2mp3 \-b 130 \-o ~/Music
+.EE
+.PP
+Make larger files of higher quality:
+.PP
+.EX
+    cd2mp3 \-b 245 \-o ~/Music
+.EE
+.PP
 .SH NOTES
 Gaps between tracks are kept, at the end of the track before them.
 Audio hidden before track 1, and data tracks, are left out with a warning.

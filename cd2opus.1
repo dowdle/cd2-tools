@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH CD2OPUS 1 2026-12-24 "cdi-tools 0.3.0" "User Commands"
+.TH CD2OPUS 1 2026-12-24 "cdi-tools 0.4.0" "User Commands"
 .SH NAME
 cd2opus \- rip an audio CD to Opus files
 .SH SYNOPSIS
@@ -16,7 +16,8 @@ are finished.
 .PP
 Track titles come from the CD\-TEXT of the disc, which few discs have, or from the
 cue sheet.
-Nothing is looked up online.
+They can also be looked up online with
+.BR \-\-musicbrainz .
 Without a title, files are named
 .I Track 01.opus
 and so on.
@@ -50,6 +51,14 @@ or the name of the input file if these are not known).
 Target bitrate in kbit/s, from 12 to 510 (default: 192).
 The bitrate varies with the music, so files can be somewhat larger or smaller.
 .TP
+.BR \-m ", " \-\-musicbrainz
+Look up the titles, artists and date at
+.IR musicbrainz.org ,
+which knows most commercial CDs.
+This sends only an ID calculated from the positions of the tracks.
+Of several releases with the same disc, the earliest official one is used.
+If the disc is not found or the lookup fails, the other titles are used, if any.
+.TP
 .BR \-A ", " \-\-artist =\fINAME\fR
 Artist of the album, instead of the one from the disc or cue sheet.
 Tracks with an artist of their own keep it.
@@ -73,10 +82,58 @@ Show the version and exit.
 .SH EXIT STATUS
 0 for success, 1 if a step failed, or 2 for invalid usage.
 .SH EXAMPLES
+.SS Rip an audio CD in a drive
+Rip the disc in the default drive:
+.PP
 .EX
-cd2opus \-A "Some Artist" \-a "Some Album" \-o ~/Music
-cd2opus \-i album.cdi \-b 128 \-o ~/Music
+    cd2opus \-o ~/Music
 .EE
+.PP
+Rip a disc in good condition faster, from a second drive:
+.PP
+.EX
+    cd2opus \-i /dev/sr1 \-\-fast \-o ~/Music
+.EE
+.PP
+.SS Convert a CD image
+Use the titles in a cue sheet:
+.PP
+.EX
+    cd2opus \-i album.cue \-o ~/Music
+.EE
+.PP
+Use an image made by cd2cdi, so that the disc need not be read again:
+.PP
+.EX
+    cd2opus \-i ~/cdi/My_Album.cdi \-m \-o ~/Music
+.EE
+.PP
+.SS Set the titles
+Look up the titles online at MusicBrainz:
+.PP
+.EX
+    cd2opus \-\-musicbrainz \-o ~/Music
+.EE
+.PP
+Give the artist and album yourself:
+.PP
+.EX
+    cd2opus \-A "Some Artist" \-a "Some Album" \-o ~/Music
+.EE
+.PP
+.SS Choose the bitrate
+Make smaller files:
+.PP
+.EX
+    cd2opus \-b 128 \-o ~/Music
+.EE
+.PP
+Make larger files of higher quality:
+.PP
+.EX
+    cd2opus \-b 256 \-o ~/Music
+.EE
+.PP
 .SH NOTES
 Opus always uses a sampling rate of 48 kHz, so the audio is converted from the
 44.1 kHz of the CD.

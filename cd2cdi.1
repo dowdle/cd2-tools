@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH CD2CDI 1 2026-12-24 "cdi-tools 0.3.0" "User Commands"
+.TH CD2CDI 1 2026-12-24 "cdi-tools 0.4.0" "User Commands"
 .SH NAME
 cd2cdi \- convert a CD to a DiscJuggler CDI image for the MiSTer Jaguar core
 .SH SYNOPSIS
@@ -84,11 +84,45 @@ found a problem.
 .B 2
 Invalid usage.
 .SH EXAMPLES
+.SS Convert an audio CD in a drive
+Read the disc in the default drive:
+.PP
 .EX
-cd2cdi \-n My_Album \-o ~/cdi
-cd2cdi \-i album.cue \-o ~/cdi
-cd2cdi \-\-check game.cdi
+    cd2cdi \-n My_Album \-o ~/cdi
 .EE
+.PP
+Read a disc in good condition faster, from a second drive:
+.PP
+.EX
+    cd2cdi \-i /dev/sr1 \-\-fast \-n My_Album \-o ~/cdi
+.EE
+.PP
+.SS Convert a CD image
+Convert a music CD image with a cue sheet:
+.PP
+.EX
+    cd2cdi \-i album.cue \-o ~/cdi
+.EE
+.PP
+Convert a Jaguar game image, giving the result another name and replacing an older one:
+.PP
+.EX
+    cd2cdi \-i "Game (USA).cue" \-n Game \-o ~/cdi \-\-force
+.EE
+.PP
+.SS Examine a CDI file
+List the tracks of an image and check its structure:
+.PP
+.EX
+    cd2cdi \-\-check ~/cdi/My_Album.cdi
+.EE
+.PP
+Check all images in a directory, and name those with problems:
+.PP
+.EX
+    for f in ~/cdi/*.cdi; do cd2cdi \-c "$f" || echo "BAD: $f"; done
+.EE
+.PP
 .SH JAGUAR GAME IMAGES
 A Jaguar game CD has two sessions.
 A cue sheet must mark the second one with a line

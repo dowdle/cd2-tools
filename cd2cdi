@@ -18,7 +18,7 @@ import time
 import wave
 
 PROG = "cd2cdi"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 SECTOR = 2352
 CHUNK = SECTOR * 512
@@ -87,17 +87,16 @@ class Source:
     def __init__(self, path, big_endian=False):
         self.path = path
         self.swapped = big_endian
-        self.wave = None
         try:
             with open(path, "rb") as f:
                 riff = f.read(4) == b"RIFF"
-            if riff and path.lower().endswith((".wav", ".wave")):
-                self.wave = wave.open(path, "rb")
-                if self.wave.getparams()[:3] != (2, 2, 44100):
-                    raise Error(f"{path} is not 44.1 kHz 16-bit stereo audio")
-                size = self.wave.getnframes() * 4
+            self.wave = riff and path.lower().endswith((".wav", ".wave"))
+            if self.wave:
+                with wave.open(path, "rb") as w:
+                    if w.getparams()[:3] != (2, 2, 44100):
+                        raise Error(f"{path} is not 44.1 kHz 16-bit stereo audio")
+                    size = w.getnframes() * 4
             else:
-                self.file = open(path, "rb")
                 size = os.path.getsize(path)
         except (OSError, EOFError, wave.Error) as e:
             raise Error(f"cannot read {path}: {e}") from None
@@ -106,22 +105,26 @@ class Source:
         self.frames = -(-size // SECTOR)
 
     def read(self, start, count):
-        """Yield count frames, starting at frame start."""
-        if self.wave:
-            self.wave.setpos(min(start * 588, self.wave.getnframes()))
-        else:
-            self.file.seek(start * SECTOR)
-        left = count * SECTOR
-        while left:
-            want = min(left, CHUNK)
-            data = (self.wave.readframes(want // 4) if self.wave
-                    else self.file.read(want))
-            if len(data) < want:
-                if not self.wave:
-                    raise Error(f"{self.path} is shorter than expected")
-                data += bytes(want - len(data))     # the last part of a frame
-            yield swap(data) if self.swapped else data
-            left -= want
+        """Yield count frames, starting at frame start.
+
+        Every call opens the file anew, as cd2opus reads tracks in parallel.
+        """
+        with (wave.open(self.path, "rb") if self.wave
+              else open(self.path, "rb")) as f:
+            if self.wave:
+                f.setpos(min(start * 588, f.getnframes()))
+            else:
+                f.seek(start * SECTOR)
+            left = count * SECTOR
+            while left:
+                want = min(left, CHUNK)
+                data = f.readframes(want // 4) if self.wave else f.read(want)
+                if len(data) < want:
+                    if not self.wave:
+                        raise Error(f"{self.path} is shorter than expected")
+                    data += bytes(want - len(data))     # the last part of a frame
+                yield swap(data) if self.swapped else data
+                left -= want
 
 
 class Track:

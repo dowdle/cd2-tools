@@ -98,6 +98,21 @@ class Convert(Base):
                          + noise(100, 6))
         self.assertEqual(t[0]["length"], 275)
 
+    def test_parallel_reading(self):
+        """Interleaved reads of one file must not disturb each other."""
+        data = noise(1200, 13)
+        path = os.path.join(self.dir, "p.wav")
+        with wave.open(path, "wb") as w:
+            w.setparams((2, 2, 44100, 0, "NONE", ""))
+            w.writeframes(data)
+        for name in (self.put("p.bin", data), path):
+            source = cd.Source(name)
+            one, two = source.read(0, 600), source.read(600, 600)
+            pairs = list(zip(one, two))
+            self.assertEqual(len(pairs), 2)
+            self.assertEqual(b"".join(a for a, _ in pairs), data[:600 * S])
+            self.assertEqual(b"".join(b for _, b in pairs), data[600 * S:])
+
     def test_cdrdao_toc(self):
         data = noise(600, 7)
         self.put("image.bin", cd.swap(data))

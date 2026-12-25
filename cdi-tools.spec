@@ -1,5 +1,5 @@
 Name:           cdi-tools
-Version:        0.3.0
+Version:        0.4.0
 Release:        1%{?dist}
 Summary:        Convert CDs to CDI images for MiSTer, Opus or MP3
 
