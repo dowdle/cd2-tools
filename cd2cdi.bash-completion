@@ -1,0 +1,34 @@
+# bash completion for cd2cdi                               -*- shell-script -*-
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+_cd2cdi()
+{
+    local cur prev words cword split
+    _init_completion -s || return
+
+    case $prev in
+        -i|--input)
+            _filedir '@(cue|CUE|toc|TOC)'
+            [[ $cur == /dev/* ]] &&
+                COMPREPLY+=($(compgen -G "$cur*" | grep -E '^/dev/(sr[0-9]+|cdrom)$'))
+            return
+            ;;
+        -c|--check)
+            _filedir '@(cdi|CDI)'
+            return
+            ;;
+        -o|--output|-w|--workdir)
+            _filedir -d
+            return
+            ;;
+        -n|--name|-h|--help|-V|--version)
+            return
+            ;;
+    esac
+    $split && return
+
+    COMPREPLY=($(compgen -W '--input= --output= --workdir= --name= --check=
+        --fast --force --help --version -i -o -w -n -c -F -f -h -V' -- "$cur"))
+    [[ ${COMPREPLY-} == *= ]] && compopt -o nospace
+} &&
+    complete -F _cd2cdi cd2cdi

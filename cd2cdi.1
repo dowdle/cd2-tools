@@ -1,0 +1,132 @@
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.TH CD2CDI 1 2026-12-24 "cd2cdi 0.1.0" "User Commands"
+.SH NAME
+cd2cdi \- convert a CD to a DiscJuggler CDI image for the MiSTer Jaguar core
+.SH SYNOPSIS
+.B cd2cdi
+.RI [ OPTION ]...
+.br
+.B cd2cdi \-\-check
+.I FILE
+.SH DESCRIPTION
+.B cd2cdi
+reads an audio CD with
+.BR cdrdao (1),
+or takes an existing CD image, and writes a
+.I .cdi
+image in the format of DiscJuggler 3.5.
+The Atari Jaguar core for MiSTer needs this format for Jaguar CD games, and for
+audio CDs played with the Virtual Light Machine.
+.PP
+The new image is read back and compared with the source before it appears under
+its final name.
+Temporary files are removed on exit.
+.PP
+Jaguar game CDs cannot be read from a drive yet.
+Images of them can be converted from a cue sheet.
+.SH OPTIONS
+.TP
+.BR \-i ", " \-\-input =\fIPATH\fR
+What to convert (default:
+.IR /dev/sr0 ):
+a drive with an audio CD in it, a
+.I .cue
+file with its BIN or WAV files, or a
+.I .toc
+file made by
+.B cdrdao read\-cd
+from an audio CD.
+.TP
+.BR \-o ", " \-\-output =\fIDIR\fR
+Directory for the finished file, created if needed (default: the current
+directory).
+.TP
+.BR \-w ", " \-\-workdir =\fIDIR\fR
+Directory for temporary files, created if needed (default: the output
+directory).
+Reading a disc needs up to 950 MB here, and as much again for the output.
+.TP
+.BR \-n ", " \-\-name =\fINAME\fR
+Base name of the output file, without an extension (default:
+.IR Audio_CD ,
+or the name of the input file).
+.TP
+.BR \-c ", " \-\-check =\fIFILE\fR
+Examine a
+.I .cdi
+file instead of making one: list its tracks, check that its structure suits
+MiSTer, and look for the Atari header if it has more than one session.
+The audio or game data itself cannot be checked.
+.TP
+.BR \-F ", " \-\-fast
+Read audio CDs faster.
+Reads still overlap to prevent clicks, but are not repeated to verify them, and
+scratches are not repaired.
+.TP
+.BR \-f ", " \-\-force
+Overwrite an existing output file.
+.TP
+.BR \-h ", " \-\-help
+Show a summary of the options and exit.
+.TP
+.BR \-V ", " \-\-version
+Show the version and exit.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+A step failed, or
+.B \-\-check
+found a problem.
+.TP
+.B 2
+Invalid usage.
+.SH EXAMPLES
+.EX
+cd2cdi \-n My_Album \-o ~/cdi
+cd2cdi \-i album.cue \-o ~/cdi
+cd2cdi \-\-check game.cdi
+.EE
+.SH JAGUAR GAME IMAGES
+A Jaguar game CD has two sessions.
+A cue sheet must mark the second one with a line
+.BR "REM SESSION 02" ,
+as those from Redump do.
+The game data is stored as audio tracks, which is normal.
+.PP
+Near the start of the second session is the text ATARI APPROVED DATA HEADER.
+.B cd2cdi
+reports if it is missing, or not in its usual place, which happens when the
+drive that read the disc returned the data slightly shifted.
+Such an image may still work.
+.SH TROUBLESHOOTING
+.TP
+.B An audio CD cannot be read
+Clean the disc, and close any player or desktop program that is using it.
+Scratched discs can take a long time, because
+.B cdrdao
+rereads damaged parts.
+.TP
+.B Permission denied on the drive
+Log in at the machine's own desktop, or add your user to the
+.B cdrom
+group.
+.TP
+.B The image does not work on MiSTer
+The core needs the Jaguar CD BIOS, also for audio CDs: it is loaded
+automatically if it is named
+.I boot1.rom
+in the Jaguar folder.
+For an audio CD, try the core's option
+.BR "Force Music CD" .
+.SH NOTES
+Gaps between tracks are kept, at the end of the track before them, as
+DiscJuggler does.
+.SH COPYRIGHT
+License GPLv3+: GNU GPL version 3 or later.
+This is free software: you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.
+.SH SEE ALSO
+.BR cdrdao (1)

@@ -1,0 +1,703 @@
+#!/usr/bin/python3 -I
+# cd2cdi - convert a CD to a DiscJuggler .cdi image for the MiSTer Jaguar core
+# SPDX-License-Identifier: GPL-3.0-or-later
+import argparse
+import array
+import fcntl
+import hashlib
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import wave
+
+PROG = "cd2cdi"
+VERSION = "0.1.0"
+
+SECTOR = 2352
+CHUNK = SECTOR * 512
+PREGAP = 150                    # frames before the first track of a session
+SESSION_GAP = 11400             # end of session 1 to the start of session 2
+LATER_SESSION_GAP = 6900        # the same for any session after that
+CDI_VERSIONS = {0x80000004: "2", 0x80000005: "3", 0x80000006: "3.5"}
+SECTOR_SIZES = {0: 2048, 1: 2336, 2: 2352, 3: 2368, 4: 2448}
+MARK = bytes.fromhex("00000100 0000ffffffff") * 2
+CAPACITY = 360000               # frames; DiscJuggler writes this for any CD
+MAGIC = b"ATARI APPROVED DATA HEADER ATRI "
+MAGIC_AT = 0x42                 # usual distance from the start of the track
+
+
+class Error(Exception):
+    pass
+
+
+def say(message):
+    print(f"==> {message}", flush=True)
+
+
+def warn(message):
+    print(f"{PROG}: warning: {message}", file=sys.stderr, flush=True)
+
+
+def msf(frames):
+    return f"{frames // 4500}:{frames // 75 % 60:02}.{frames % 75:02}"
+
+
+def frames(text):
+    if ":" not in text:
+        if int(text) % 588:
+            raise Error(f"position {text} is not on a frame boundary")
+        return int(text) // 588                     # given in samples
+    m, s, f = map(int, text.split(":"))
+    return (m * 60 + s) * 75 + f
+
+
+def swap(data):
+    samples = array.array("H", data)
+    samples.byteswap()
+    return samples.tobytes()
+
+
+class Progress:
+    def __init__(self, what, total):
+        self.what, self.total, self.last = what, max(total, 1), 0
+        self.live = sys.stdout.isatty()
+
+    def update(self, done):
+        now = time.monotonic()
+        if self.live and now - self.last >= 0.5:
+            self.last = now
+            print(f"\r    {self.what} {min(100, 100 * done / self.total):5.1f}%",
+                  end="", flush=True)
+
+    def finish(self):
+        print(f"{chr(13) if self.live else ''}    {self.what} 100.0%", flush=True)
+
+
+# ---------------------------------------------------------------- input images
+
+class Source:
+    """The CD audio, or raw sectors, held in a BIN or WAV file."""
+    def __init__(self, path, big_endian=False):
+        self.path = path
+        self.swapped = big_endian
+        self.wave = None
+        try:
+            with open(path, "rb") as f:
+                riff = f.read(4) == b"RIFF"
+            if riff and path.lower().endswith((".wav", ".wave")):
+                self.wave = wave.open(path, "rb")
+                if self.wave.getparams()[:3] != (2, 2, 44100):
+                    raise Error(f"{path} is not 44.1 kHz 16-bit stereo audio")
+                size = self.wave.getnframes() * 4
+            else:
+                self.file = open(path, "rb")
+                size = os.path.getsize(path)
+        except (OSError, EOFError, wave.Error) as e:
+            raise Error(f"cannot read {path}: {e}") from None
+        if size % SECTOR and not self.wave:
+            raise Error(f"{path} is not made of whole {SECTOR}-byte sectors")
+        self.frames = -(-size // SECTOR)
+
+    def read(self, start, count):
+        """Yield count frames, starting at frame start."""
+        if self.wave:
+            self.wave.setpos(min(start * 588, self.wave.getnframes()))
+        else:
+            self.file.seek(start * SECTOR)
+        left = count * SECTOR
+        while left:
+            want = min(left, CHUNK)
+            data = (self.wave.readframes(want // 4) if self.wave
+                    else self.file.read(want))
+            if len(data) < want:
+                if not self.wave:
+                    raise Error(f"{self.path} is shorter than expected")
+                data += bytes(want - len(data))     # the last part of a frame
+            yield swap(data) if self.swapped else data
+            left -= want
+
+
+class Track:
+    def __init__(self, session, mode=0):
+        self.session = session
+        self.mode = mode                # 0 = audio, 1 or 2 = data
+        self.parts = []                 # (Source or None for silence, start, count)
+        self.pregap = 0                 # frames of parts before INDEX 01
+        self.start = 0                  # frame on the disc where parts begin
+
+    @property
+    def total(self):
+        return sum(count for _, _, count in self.parts)
+
+
+def read_cue(path):
+    """Return the tracks of a cue sheet as raw entries for layout()."""
+    base = os.path.dirname(os.path.abspath(path))
+    with open(path, "rb") as f:
+        raw = f.read()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252", "replace")
+    entries = []
+    source = None
+    session = 1
+    for line in text.splitlines():
+        line = line.strip()
+        if m := re.match(r"REM\s+SESSION\s+(\d+)", line, re.I):
+            session = int(m[1])
+        elif m := re.match(r'FILE\s+(?:"([^"]+)"|(\S+))\s+(\S+)', line, re.I):
+            name, kind = m[1] or m[2], m[3].upper()
+            if kind not in ("BINARY", "MOTOROLA", "WAVE"):
+                raise Error(f"{kind} files are not supported in cue sheets")
+            source = Source(os.path.join(base, name), kind == "MOTOROLA")
+            if kind == "WAVE" and not source.wave:
+                raise Error(f"{name} is not a WAV file; convert it to WAV first")
+        elif m := re.match(r"TRACK\s+(\d+)\s+(\S+)", line, re.I):
+            kind = m[2].upper()
+            modes = {"AUDIO": 0, "MODE1/2352": 1, "MODE2/2352": 2}
+            if kind not in modes:
+                raise Error(f"track {m[1]} is {kind}; only tracks with whole"
+                            f" {SECTOR}-byte sectors are supported")
+            entries.append({"session": session, "mode": modes[kind],
+                            "index": {}, "before": 0, "after": 0})
+        elif m := re.match(r"INDEX\s+(\d+)\s+(\d+:\d+:\d+)", line, re.I):
+            if not entries or not source:
+                raise Error(f"INDEX without a TRACK and FILE in {path}")
+            entries[-1]["index"][int(m[1])] = (source, frames(m[2]))
+        elif m := re.match(r"(PREGAP|POSTGAP)\s+(\d+:\d+:\d+)", line, re.I):
+            if not entries:
+                raise Error(f"{m[1]} without a TRACK in {path}")
+            entries[-1]["before" if m[1].upper() == "PREGAP" else "after"] = frames(m[2])
+    if not entries:
+        raise Error(f"no tracks in {path}")
+    return entries
+
+
+def read_toc(path):
+    """Return the tracks of an audio TOC as made by "cdrdao read-cd"."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = re.sub(r"^\s*//.*$", "", f.read(), flags=re.M)
+    # Drop CD-TEXT blocks, whose titles could look like statements.
+    text = re.sub(r"^\s*CD_TEXT\s*\{.*?^\}", "", text, flags=re.M | re.S)
+    _, *tracks = re.split(r"^\s*TRACK\s+", text, flags=re.M)
+    if not tracks:
+        raise Error(f"no tracks in {path}")
+    entries = []
+    sources = {}
+    for number, track in enumerate(tracks, 1):
+        if not track.startswith("AUDIO"):
+            raise Error(f"track {number} is a data track; only audio is supported")
+        files = re.findall(r'^\s*(?:AUDIO)?FILE\s+"([^"]+)"\s+(?:#\d+\s+)?'
+                           r"([\d:]+)(?:\s+([\d:]+))?\s*$", track, flags=re.M)
+        if len(files) != 1 or re.search(r"^\s*(SILENCE|ZERO|PREGAP|SWAP)\b",
+                                        track, flags=re.M):
+            raise Error(f"track {number} of {path} has a layout that is not"
+                        " supported; use a cue sheet instead")
+        name, start, _ = files[0]
+        if name not in sources:
+            # Raw cdrdao images are big-endian.
+            sources[name] = Source(os.path.join(os.path.dirname(os.path.abspath(path)), name),
+                                   not name.lower().endswith(".wav"))
+        start = frames(start)
+        gap = re.search(r"^\s*START(?:\s+([\d:]+))?\s*$", track, flags=re.M)
+        gap = frames(gap[1]) if gap and gap[1] else 0
+        entries.append({"session": 1, "mode": 0, "before": 0, "after": 0,
+                        "index": {0: (sources[name], start),
+                                  1: (sources[name], start + gap)}})
+    return entries
+
+
+# ------------------------------------------------------------------- the layout
+
+def layout(entries):
+    """Arrange the tracks as DiscJuggler does.
+
+    Only the first track of a session gets a pregap. Any other gap goes at the
+    end of the track before it, which is where a CD player plays it. MiSTer's
+    core does not handle long gaps in front of a track.
+    """
+    tracks = []
+    for number, entry in enumerate(entries, 1):
+        index = entry["index"]
+        if 1 not in index:
+            raise Error(f"track {number} has no INDEX 01")
+        source, begin = index[1]
+        gap_source, gap_begin = index.get(0, index[1])
+        # Where this track's data ends: at the next track, or the end of the file
+        end = source.frames
+        if number < len(entries):
+            following = entries[number]["index"]
+            for point in (following.get(0), following.get(1)):
+                if point and point[0] is source:
+                    end = point[1]
+                    break
+        if gap_source is source:
+            gap = [(source, gap_begin, begin - gap_begin)]
+        else:                           # INDEX 00 is at the end of another file
+            gap = [(gap_source, gap_begin, gap_source.frames - gap_begin),
+                   (source, 0, begin)]
+        if begin >= end or any(count < 0 for _, _, count in gap):
+            raise Error(f"track {number} has bad INDEX positions")
+        stored = sum(count for _, _, count in gap)
+
+        track = Track(entry["session"], entry["mode"])
+        previous = tracks[-1] if tracks else None
+        if previous and track.session < previous.session:
+            raise Error("the sessions are not in order")
+        if not previous or track.session != previous.session:
+            silence = max(PREGAP - stored, entry["before"])
+            track.parts = [(None, 0, silence), *gap]
+            track.pregap = silence + stored
+            if previous:
+                space = SESSION_GAP if previous.session == 1 else LATER_SESSION_GAP
+                index1 = previous.start + previous.total + space
+                track.start = index1 - track.pregap
+        else:
+            previous.parts += [(None, 0, entry["before"]), *gap]
+            track.start = previous.start + previous.total
+        track.parts += [(source, begin, end - begin), (None, 0, entry["after"])]
+        track.parts = [part for part in track.parts if part[2]]
+        tracks.append(track)
+
+    # Number the sessions 1, 2, ... without holes.
+    order = sorted({track.session for track in tracks})
+    for track in tracks:
+        track.session = order.index(track.session) + 1
+    if len(tracks) > 99:
+        raise Error("a CD cannot have more than 99 tracks")
+    return tracks
+
+
+# -------------------------------------------------------------- writing the CDI
+
+def descriptor(tracks, name):
+    """Build the table that DiscJuggler 3.5 writes after the track data."""
+    name = name.encode("utf-8", "replace")[:255]
+    head = (bytes(4) + MARK + bytes(3) + bytes([len(tracks), len(name)]) + name
+            + bytes(11) + b"\x02" + bytes(7)
+            + struct.pack("<IIHH", 0x80000000, CAPACITY, 0, 0x98))
+    sessions = tracks[-1].session
+    out = bytearray(struct.pack("<H", sessions))
+    for session in range(1, sessions + 1):
+        members = [t for t in tracks if t.session == session]
+        out += struct.pack("<H", len(members))
+        for number, t in enumerate(members):
+            block = bytearray(0x57)
+            struct.pack_into("<II", block, 0x00, t.pregap, t.total - t.pregap)
+            struct.pack_into("<I", block, 0x0E, t.mode)
+            struct.pack_into("<IIII", block, 0x16, session - 1, number,
+                             t.start, t.total)
+            struct.pack_into("<II", block, 0x36, 2, 4 if t.mode else 0)
+            struct.pack_into("<I", block, 0x3F, t.total)
+            tail = bytearray(87)
+            tail[1:9] = b"\xff" * 8
+            struct.pack_into("<IIIII", tail, 9, 1, 0x80, 2, 0x10, 44100)
+            tail[71:75] = b"\xff" * 4
+            out += head + struct.pack("<H", 2) + block + tail
+        out += bytes(8) + struct.pack("<I", members[0].start) + b"\0"
+    end = bytearray(DISC_TAIL)      # purpose unknown
+    end[2] = end[6] = 1
+    end[DISC_TAIL_80] = 0x80
+    out += bytes(2) + head + struct.pack("<I", tracks[-1].start + tracks[-1].total) + end
+    return bytes(out) + struct.pack("<II", 0x80000006, len(out) + 8)
+
+
+# Size of the end of the table, and the place of an 0x80 in it
+DISC_TAIL = 175
+DISC_TAIL_80 = 34
+
+
+def write_cdi(tracks, out, name):
+    """Write the image and return the SHA-256 of its track data."""
+    total = sum(t.total for t in tracks)
+    progress = Progress("Written", total)
+    digest = hashlib.sha256()
+    done = 0
+    for track in tracks:
+        for source, start, count in track.parts:
+            for data in (source.read(start, count) if source
+                         else [bytes(count * SECTOR)]):
+                out.write(data)
+                digest.update(data)
+                done += len(data) // SECTOR
+                progress.update(done)
+    out.write(descriptor(tracks, name))
+    out.flush()
+    os.fsync(out.fileno())
+    progress.finish()
+    return digest.digest()
+
+
+# -------------------------------------------------------------- reading a CDI
+
+def parse_cdi(f):
+    """Read the table of a CDI, stepping through it as MiSTer's core does."""
+    size = f.seek(0, os.SEEK_END)
+    if size < 16:
+        raise Error("the file is too short to be a CDI")
+    f.seek(size - 8)
+    version, offset = struct.unpack("<II", f.read(8))
+    if version not in CDI_VERSIONS:
+        raise Error("not a DiscJuggler CDI (no version at the end of the file)")
+    v2 = version == 0x80000004
+    table = size - offset if version == 0x80000006 else offset
+    if not 0 <= table < size - 8:
+        raise Error("the table is outside the file; it may be cut short")
+    f.seek(table)
+    h = f.read(1 << 20)
+    tracks = []
+    position = 0
+    try:
+        at = 2
+        for session in range(1, h[0] + 1):
+            count = h[at]
+            if count:
+                at += 0x1E
+            for _ in range(count):
+                if h[at - 0x18:at - 4] != MARK:
+                    raise Error(f"no track {len(tracks) + 1} where MiSTer would"
+                                " look for it")
+                at += h[at] + (0x1A if v2 else 0x22)
+                pregap, length = struct.unpack_from("<II", h, at)
+                mode, = struct.unpack_from("<I", h, at + 0x0E)
+                start, total = struct.unpack_from("<II", h, at + 0x1E)
+                code = h[at + 0x36]
+                if code not in SECTOR_SIZES:
+                    raise Error(f"track {len(tracks) + 1} has an unknown sector size")
+                tracks.append({"session": session, "pregap": pregap,
+                               "length": length, "mode": mode, "start": start,
+                               "total": total, "sector": SECTOR_SIZES[code],
+                               "position": position})
+                position += total * SECTOR_SIZES[code]
+                at += 0x36 + (0x21 if v2 else 0x78) + 0x1C
+            at += (0x0C if v2 else 0x0D) - (0x1C if count else 0)
+    except (IndexError, struct.error):
+        raise Error("the table is damaged") from None
+    return CDI_VERSIONS[version], table, tracks
+
+
+def problems(table, tracks):
+    """Describe what is wrong with a parsed CDI."""
+    found = []
+    if not tracks:
+        found.append("there are no tracks")
+    if len({t["sector"] for t in tracks}) > 1:
+        found.append("the tracks have different sector sizes, which MiSTer"
+                     " does not support")
+    elif tracks and tracks[0]["sector"] not in (2352, 2448):
+        found.append(f"MiSTer does not support {tracks[0]['sector']}-byte sectors")
+    if table >= 1 << 30:
+        found.append("the file is over 1 GiB, which MiSTer does not support")
+    end = tracks[-1]["position"] + tracks[-1]["total"] * tracks[-1]["sector"] if tracks else 0
+    if end != table:
+        found.append(f"the tracks add up to {end} bytes, but the file has {table}")
+    previous = None
+    for number, t in enumerate(tracks, 1):
+        if t["pregap"] + t["length"] != t["total"]:
+            found.append(f"the lengths of track {number} do not add up")
+        if previous and (t["start"] < previous["start"] + previous["total"]
+                         or t["session"] == previous["session"]
+                         and t["start"] != previous["start"] + previous["total"]):
+            found.append(f"track {number} does not follow the one before it")
+        previous = t
+    return found
+
+
+def find_header(f, tracks):
+    """Return how far the game's header is from its usual place, or None."""
+    boot = next((t for t in tracks if t["session"] == 2), None)
+    if not boot or boot["sector"] != SECTOR:
+        return None
+    index1 = boot["position"] + boot["pregap"] * SECTOR
+    start = max(boot["position"], index1 - 32 * SECTOR)
+    f.seek(start)
+    data = f.read(64 * SECTOR)
+    found = data.find(swap(MAGIC))
+    return None if found < 0 else start + found - index1 - MAGIC_AT
+
+
+def show(version, tracks):
+    print(f"    DiscJuggler {version}, {tracks[-1]['session']} session(s),"
+          f" {len(tracks)} track(s)")
+    print("    Session  Track  Type      Start     Length")
+    for number, t in enumerate(tracks, 1):
+        kind = "audio" if t["mode"] == 0 else f"mode {t['mode']}"
+        print(f"    {t['session']:7}  {number:5}  {kind:6} "
+              f"{msf(t['start'] + t['pregap']):>9}  {msf(t['length']):>9}")
+
+
+def report_header(shift):
+    if shift is None:
+        warn("this has more than one session but no Atari header, so it is not"
+             " a bootable Jaguar game")
+    elif shift:
+        warn(f"the Atari header is {abs(shift)} bytes"
+             f" {'before' if shift < 0 else 'after'} its usual place; the game"
+             " may still work")
+    else:
+        say("Atari header found in its usual place")
+
+
+def check(path):
+    with open(path, "rb") as f:
+        say(f"Checking {path}")
+        version, table, tracks = parse_cdi(f)
+        bad = problems(table, tracks)
+        if tracks:
+            show(version, tracks)
+            if tracks[-1]["session"] > 1:
+                report_header(find_header(f, tracks))
+    for problem in bad:
+        warn(problem)
+    say("Problems were found" if bad else "The structure of this CDI is good")
+    return 1 if bad else 0
+
+
+def verify(f, digest):
+    """Read back a new CDI and compare it with what was meant to be written."""
+    version, table, tracks = parse_cdi(f)
+    if bad := problems(table, tracks):
+        raise Error("the new CDI is wrong: " + "; ".join(bad))
+    progress = Progress("Verified", table)
+    actual = hashlib.sha256()
+    f.seek(0)
+    left = table
+    while left:
+        data = f.read(min(left, CHUNK))
+        if not data:
+            break
+        actual.update(data)
+        left -= len(data)
+        progress.update(table - left)
+    if actual.digest() != digest:
+        raise Error("the new CDI does not match the source; check the disk")
+    progress.finish()
+    return version, tracks
+
+
+# ------------------------------------------------------------ reading a disc
+
+def disc_type(device):
+    try:
+        fd = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as e:
+        raise Error(f"cannot open {device}: {e.strerror}") from None
+    try:
+        # CDROM_DRIVE_STATUS, waiting for a disc that is still spinning up
+        for _ in range(30):
+            status = fcntl.ioctl(fd, 0x5326, 0x7FFFFFFF)
+            if status != 3:                         # CDS_DRIVE_NOT_READY
+                break
+            time.sleep(1)
+        kind = fcntl.ioctl(fd, 0x5327) if status in (0, 4) else 0
+    except OSError:
+        raise Error(f"{device} is not a CD drive") from None
+    finally:
+        os.close(fd)
+    return {100: "audio", 105: "mixed", 103: "data", 104: "data",
+            101: "data", 102: "data"}.get(kind, "none")
+
+
+def session_count(device):
+    result = subprocess.run(["cdrdao", "disk-info", "--device", device],
+                            stdin=subprocess.DEVNULL, capture_output=True,
+                            text=True, errors="replace")
+    m = re.search(r"^Sessions\s*:\s*(\d+)", result.stdout + result.stderr, re.M)
+    return int(m[1]) if m else None
+
+
+def check_disc(device):
+    kind = disc_type(device)
+    if kind == "none":
+        raise Error(f"no readable disc in {device}")
+    if kind == "data":
+        raise Error(f"the disc in {device} is not an audio CD")
+    sessions = session_count(device)
+    if kind == "audio" and sessions is None:
+        warn("cannot tell how many sessions this disc has; if it is a Jaguar"
+             " game, the result will not work")
+    elif kind == "audio" and sessions > 1:
+        raise Error("this looks like a Jaguar game CD (audio in more than one"
+                    " session); reading those from a drive is not supported yet")
+    if kind == "mixed":
+        warn("this CD also has data; only the audio will be converted, or the"
+             " disc is refused")
+
+
+def rip_cd(device, directory, fast):
+    """Run cdrdao, which prints no progress itself, and report on it."""
+    command = ["cdrdao", "read-cd", "--device", device, "--datafile", "image.bin"]
+    if fast:
+        # Overlapping reads against jitter, but no repeated verification
+        command += ["--paranoia-mode", "1"]
+    child = subprocess.Popen(command + ["image.toc"], cwd=directory,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, errors="replace")
+    image = os.path.join(directory, "image.bin")
+    lines = []
+    total = [0]                                     # CD frames to copy
+
+    def listen():
+        for line in child.stdout:
+            line = line.rstrip()
+            lines.append(line)
+            if m := re.match(r"Analyzing track (\d+)", line):
+                print(f"    Looking for gaps: track {int(m[1])}", flush=True)
+            elif m := re.match(r"Copying .*length ([\d:]+) to ", line):
+                total[0] += frames(m[1])
+                print(f"    Copying {msf(total[0])[:-3]} of audio", flush=True)
+            elif re.match(r"(WARNING|ERROR)", line):
+                print(f"\n    cdrdao: {line}", flush=True)
+
+    listener = threading.Thread(target=listen, daemon=True)
+    listener.start()
+    progress = None
+    try:
+        while child.poll() is None:
+            time.sleep(0.5)
+            if total[0]:
+                if progress is None or progress.total != total[0]:
+                    progress = Progress("Copied", total[0])
+                if os.path.exists(image):
+                    progress.update(os.path.getsize(image) // SECTOR)
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait()
+    listener.join(5)
+    if child.returncode:
+        print("\n    Last messages from cdrdao:")
+        for line in lines[-15:]:
+            print(f"      {line}")
+        raise Error(f"cdrdao failed (see TROUBLESHOOTING in {PROG}(1))")
+    if progress:
+        progress.finish()
+    return os.path.join(directory, "image.toc")
+
+
+# ----------------------------------------------------------------------- main
+
+def check_space(directory, need):
+    free = shutil.disk_usage(directory).free
+    if free < need:
+        raise Error(f"not enough space in {directory}: need {need >> 20} MiB,"
+                    f" have {free >> 20} MiB")
+
+
+def convert(args):
+    source = args.input
+    if not os.path.exists(source):
+        raise Error(f"input not found: {source}")
+    drive = not os.path.isfile(source)
+    extension = os.path.splitext(source)[1].lower()
+    if drive:
+        if not shutil.which("cdrdao"):
+            raise Error("required command not found: cdrdao")
+    elif extension == ".cdi":
+        raise Error(f"{source} is already a CDI; use --check to examine it")
+    elif extension not in (".cue", ".toc"):
+        raise Error(f"unsupported input: {source} (use a drive, .cue or .toc)")
+    elif args.fast:
+        warn("--fast only affects discs in a drive")
+
+    name = args.name or ("Audio_CD" if drive
+                         else os.path.splitext(os.path.basename(source))[0])
+    os.makedirs(args.output, exist_ok=True)
+    workdir = args.workdir or args.output
+    os.makedirs(workdir, exist_ok=True)
+    target = os.path.join(args.output, name + ".cdi")
+    if os.path.exists(target) and not args.force:
+        raise Error(f"{target} already exists (use --force to overwrite)")
+
+    with tempfile.TemporaryDirectory(prefix=f".{PROG}.", dir=workdir) as tmp:
+        if drive:
+            check_disc(source)
+            check_space(workdir, 950_000_000)
+            say(f"Reading audio CD in {source}")
+            entries = read_toc(rip_cd(os.path.realpath(source), tmp, args.fast))
+        else:
+            entries = read_cue(source) if extension == ".cue" else read_toc(source)
+        tracks = layout(entries)
+        check_space(args.output, sum(t.total for t in tracks) * SECTOR + (1 << 20))
+        say("Creating CDI")
+        fd, partial = tempfile.mkstemp(prefix=f".{PROG}.", suffix=".cdi",
+                                       dir=args.output)
+        try:
+            with os.fdopen(fd, "w+b") as out:
+                digest = write_cdi(tracks, out, name + ".cdi")
+                say("Verifying CDI")
+                version, found = verify(out, digest)
+                show(version, found)
+                if found[-1]["session"] > 1:
+                    report_header(find_header(out, found))
+            umask = os.umask(0)
+            os.umask(umask)
+            os.chmod(partial, 0o666 & ~umask)
+            os.replace(partial, target)
+        except BaseException:
+            os.unlink(partial)
+            raise
+    say(f"CDI: {target}")
+    return 0
+
+
+def parse_args():
+    p = argparse.ArgumentParser(
+        prog=PROG, add_help=False, allow_abbrev=False,
+        usage=f"{PROG} [OPTION]...\n       {PROG} --check FILE",
+        description="Convert an audio CD, or a CD image, to a DiscJuggler .cdi"
+                    " image for the MiSTer Atari Jaguar core.",
+        epilog=f"See the {PROG}(1) man page for details.")
+    p.add_argument("-i", "--input", metavar="PATH", default="/dev/sr0",
+                   help="CD drive, .cue or .toc file (default: /dev/sr0)")
+    p.add_argument("-o", "--output", metavar="DIR", default=".",
+                   help="directory for the finished file (default: .)")
+    p.add_argument("-w", "--workdir", metavar="DIR",
+                   help="directory for temporary files (default: output DIR)")
+    p.add_argument("-n", "--name", metavar="NAME",
+                   help="base name of the output (default: Audio_CD, or the"
+                        " name of the input file)")
+    p.add_argument("-c", "--check", metavar="FILE",
+                   help="examine a .cdi file instead of making one")
+    p.add_argument("-F", "--fast", action="store_true",
+                   help="read audio CDs faster, with less error checking")
+    p.add_argument("-f", "--force", action="store_true",
+                   help="overwrite an existing output file")
+    p.add_argument("-h", "--help", action="help", help="show this help and exit")
+    p.add_argument("-V", "--version", action="version",
+                   version=f"{PROG} {VERSION}", help="show the version and exit")
+    args = p.parse_args()
+    if args.name is not None and (not args.name or "/" in args.name
+                                  or args.name.startswith(".")):
+        p.error("--name must not be empty, contain '/' or start with '.'")
+    return args
+
+
+def main():
+    def stop(*_):
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    sys.stdout.reconfigure(line_buffering=True)
+    args = parse_args()
+    try:
+        return check(args.check) if args.check else convert(args)
+    except KeyboardInterrupt:
+        print()
+        return 130
+    except (Error, OSError) as e:
+        print(f"{PROG}: error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

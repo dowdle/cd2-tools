@@ -1,0 +1,19 @@
+# Disc images: never commit these
+samples/
+*.cdi
+*.bin
+*.cue
+*.toc
+*.wav
+
+# Build output
+rpms/
+*.rpm
+
+# Temporary files and logs
+.cd2cdi.*
+*.log
+__pycache__/
+
+# Private notes
+testing-instructions.txt
