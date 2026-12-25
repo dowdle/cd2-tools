@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH CD2OPUS 1 2026-12-24 "cd2-tools 0.7.1" "User Commands"
+.TH CD2OPUS 1 2026-12-24 "cd2-tools 0.8.0" "User Commands"
 .SH NAME
 cd2opus \- rip an audio CD to Opus files
 .SH SYNOPSIS
@@ -50,9 +50,22 @@ or
 .I Audio_CD
 or the name of the input file if these are not known).
 .TP
+.BR \-t ", " \-\-formats =\fILIST\fR
+Make files of these formats, with the disc read only once:
+.BR opus ,
+.B mp3
+and
+.BR flac ,
+separated by commas, or
+.B all
+(default:
+.BR opus ).
+They go into the same directory, each with a playlist.
+.TP
 .BR \-b ", " \-\-bitrate =\fIKBITS\fR
 Target bitrate in kbit/s, from 12 to 510 (default: 192).
 The bitrate varies with the music, so files can be somewhat larger or smaller.
+If both Opus and MP3 files are made, it applies to both, and must be from 65 to 245.
 .TP
 .BR \-m ", " \-\-musicbrainz
 Look up the titles, artists, date, genre and front cover at
@@ -164,6 +177,19 @@ Make larger files of higher quality:
 .PP
 .EX
     cd2opus \-b 256 \-o ~/Music
+.EE
+.PP
+.SS Make several formats at once
+Make Opus, MP3 and FLAC files:
+.PP
+.EX
+    cd2opus \-\-formats=all \-m \-o ~/Music
+.EE
+.PP
+Make two formats from an image:
+.PP
+.EX
+    cd2opus \-t opus,mp3 \-i ~/cdi/My_Album.cdi \-m \-o ~/Music
 .EE
 .PP
 .SH NOTES

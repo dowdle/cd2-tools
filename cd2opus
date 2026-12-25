@@ -1,9 +1,10 @@
 #!/usr/bin/python3 -I
 # cd2opus, cd2mp3, cd2flac - rip an audio CD to Opus, MP3 or FLAC files
-# The name it is started by selects the format. Discs are read by cd2cdi's code.
+# The name it is started by selects the usual format. Discs are read by cd2cdi's code.
 # SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
 import base64
+import collections
 import concurrent.futures
 import hashlib
 import importlib.machinery
@@ -27,19 +28,20 @@ _loader = importlib.machinery.SourceFileLoader("cd2cdi", _path)
 cd = importlib.util.module_from_spec(importlib.util.spec_from_loader("cd2cdi", _loader))
 _loader.exec_module(cd)
 PROG = os.path.basename(sys.argv[0])
-MP3, FLAC = PROG == "cd2mp3", PROG == "cd2flac"
-if not MP3 and not FLAC:
+if PROG not in ("cd2mp3", "cd2flac"):
     PROG = "cd2opus"
 cd.PROG = PROG
-FORMAT, ENCODER, SUFFIX = (("MP3", "lame", ".mp3") if MP3
-                           else ("FLAC", "flac", ".flac") if FLAC
-                           else ("Opus", "opusenc", ".opus"))
+Format = collections.namedtuple("Format", "name encoder suffix lowest highest")
+FORMATS = {                     # with the range of bitrates, if there is a choice
+    "opus": Format("Opus", "opusenc", ".opus", 12, 510),
+    "mp3": Format("MP3", "lame", ".mp3", 65, 245),
+    "flac": Format("FLAC", "flac", ".flac", None, None),
+}
 # LAME's variable bitrate levels, and the average bitrate each aims for
 VBR_LEVELS = {245: 0, 225: 1, 190: 2, 175: 3, 165: 4, 130: 5, 115: 6, 100: 7,
               85: 8, 65: 9}
-# The names that MusicBrainz's own tagger, Picard, uses in Opus and
-# FLAC files, and in MP3 files.
-# The recording's ID has a special place in MP3 files: see add_recording_id().
+# The names that MusicBrainz's own tagger, Picard, uses in Opus and FLAC
+# files, and in MP3 files. The recording's ID has a special place in MP3 files: see add_recording_id().
 ID_TAGS = {
     "MUSICBRAINZ_ALBUMID": "MusicBrainz Album Id",
     "MUSICBRAINZ_ALBUMARTISTID": "MusicBrainz Album Artist Id",
@@ -48,7 +50,6 @@ ID_TAGS = {
     "MUSICBRAINZ_RELEASETRACKID": "MusicBrainz Release Track Id",
     "MUSICBRAINZ_DISCID": "MusicBrainz Disc Id",
 }
-LOWEST, HIGHEST = (65, 245) if MP3 else (12, 510)
 Error, say, warn = cd.Error, cd.say, cd.warn
 
 MAX_COVER = 10 << 20            # bytes
@@ -385,12 +386,13 @@ def add_recording_id(path, recording):
         f.write(header + frame + data[10:])
 
 
-def encode(track, path, bitrate, tags, cover):
-    if FLAC:
+def encode(track, path, form, bitrate, tags, cover):
+    if form.encoder == "flac":
         size = sum(count for _, _, count in audio_parts(track)) * cd.SECTOR
         command = flac_command(path, size, tags, cover)
     else:
-        command = (mp3_command if MP3 else opus_command)(path, bitrate, tags, cover)
+        command = (mp3_command if form.encoder == "lame" else opus_command)(
+            path, bitrate, tags, cover)
     with tempfile.TemporaryFile() as log:
         child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log, stderr=log,
                                  env={**os.environ, "LC_ALL": "C.UTF-8"})
@@ -409,23 +411,28 @@ def encode(track, path, bitrate, tags, cover):
         if child.wait():
             log.seek(0)
             text = log.read().decode("utf-8", "replace").strip()
-            raise Error(f"{ENCODER} failed: {text or child.returncode}")
-    if MP3 and "MUSICBRAINZ_TRACKID" in tags:
+            raise Error(f"{form.encoder} failed: {text or child.returncode}")
+    if form.encoder == "lame" and "MUSICBRAINZ_TRACKID" in tags:
         add_recording_id(path, tags["MUSICBRAINZ_TRACKID"])
 
 
-def is_taken(directory):
-    """Tell if a directory has files of this format; others do not matter."""
-    return os.path.lexists(directory) and (
-        not os.path.isdir(directory)
-        or any(name.lower().endswith(SUFFIX) for name in os.listdir(directory)))
+def taken(directory, formats):
+    """Return the names of the formats that a directory already has files of."""
+    if not os.path.isdir(directory):
+        return "other" if os.path.lexists(directory) else ""
+    files = [file.lower() for file in os.listdir(directory)]
+    return " and ".join(f.name for f in formats
+                        if any(file.endswith(f.suffix) for file in files))
 
 
 def convert(args):
     source = args.input
-    for command in (ENCODER, "cdrdao"):
-        if not shutil.which(command) and (command == ENCODER
-                                          or not os.path.isfile(source)):
+    formats = args.formats
+    needed = [f.encoder for f in formats]
+    if not os.path.isfile(source):
+        needed.append("cdrdao")
+    for command in needed:
+        if not shutil.which(command):
             raise Error(f"required command not found: {command}")
     if not os.path.exists(source):
         raise Error(f"input not found: {source}")
@@ -439,9 +446,10 @@ def convert(args):
                 raise Error(f"{args.cover} is not a JPEG or PNG picture")
     if not drive and args.fast:
         warn("--fast only affects discs in a drive")
-    if args.name and is_taken(os.path.join(args.output, args.name)) and not args.force:
-        raise Error(f"{os.path.join(args.output, args.name)} already has {FORMAT}"
-                    " files (use --force to overwrite)")
+    if args.name and not args.force:
+        target = os.path.join(args.output, args.name)
+        if old := taken(target, formats):
+            raise Error(f"{target} already has {old} files (use --force to overwrite)")
 
     os.makedirs(args.output, exist_ok=True)
     workdir = args.workdir or args.output
@@ -480,16 +488,16 @@ def convert(args):
                 name += f" (Disc {titles[0]['disc']})"
             name = file_name(name)
         target = os.path.join(args.output, name or "Audio_CD")
-        if is_taken(target) and not args.force:
+        if not args.force and (old := taken(target, formats)):
             if not drive:
-                raise Error(f"{target} already has {FORMAT} files (use --name to"
+                raise Error(f"{target} already has {old} files (use --name to"
                             " choose another name, or --force to overwrite)")
             # Reading the disc took long, so do not let that be for nothing.
-            old, number = target, 2
-            while is_taken(target):
-                target = f"{old} ({number})"
+            first, number = target, 2
+            while taken(target, formats):
+                target = f"{first} ({number})"
                 number += 1
-            warn(f"{old} already has {FORMAT} files; using {target}")
+            warn(f"{first} already has {old} files; using {target}")
 
         jobs = []
         for number, track in enumerate(tracks, 1):
@@ -514,45 +522,65 @@ def convert(args):
                 tags.append(("ALBUMARTIST", artist))
             base = (f"{number:02} - {file_name(title)}" if file_name(title)
                     else f"Track {number:02}")
-            jobs.append((track, base + SUFFIX,
+            jobs.append((track, base,
                          {key: value for key, value in tags if value}))
         if not jobs:
             raise Error("there are no audio tracks")
 
         cover = find_cover(args.cover, titles[0].get("covers"), new)
-        say(f"Encoding {len(jobs)} track(s)"
-            + ("" if FLAC else f" at about {args.bitrate} kbit/s"))
+        lossy = any(f.lowest for f in formats)
+        say(f"Encoding {len(jobs)} track(s) to {' and '.join(f.name for f in formats)}"
+            + (f" at about {args.bitrate} kbit/s" if lossy else ""))
         # Room for the result, with a margin as the size varies
         seconds = sum(t.total for t, _, _ in jobs) / 75
-        cd.check_space(args.output, int(seconds * (1000 if FLAC else args.bitrate * 1.5) * 1000 / 8) + (1 << 20))
+        rate = sum(args.bitrate * 1.5 if f.lowest else 1411 for f in formats)
+        cd.check_space(args.output, int(seconds * rate * 1000 / 8) + (1 << 20))
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
-            waiting = [pool.submit(encode, track, os.path.join(new, file),
-                                   args.bitrate, tags, cover) for track, file, tags in jobs]
+            waiting = [[pool.submit(encode, track, os.path.join(new, base + f.suffix),
+                                    f, args.bitrate, tags, cover) for f in formats]
+                       for track, base, tags in jobs]
             try:
-                for (track, file, _), job in zip(jobs, waiting):
-                    job.result()
-                    print(f"    {cd.msf(track.total - track.pregap)[:-3]:>6}  {file}")
+                for (track, base, _), group in zip(jobs, waiting):
+                    for job in group:
+                        job.result()
+                    print(f"    {cd.msf(track.total - track.pregap)[:-3]:>6}  {base}"
+                          + (formats[0].suffix if len(formats) == 1 else ""))
             except BaseException:
                 pool.shutdown(cancel_futures=True)
                 raise
-        # Files of different formats may share a directory, so tell their playlists apart.
-        write_playlist(os.path.join(new, f"{os.path.basename(target)} ({FORMAT}).m3u8"), jobs)
+        # The formats may share a directory, so tell their playlists apart.
+        for f in formats:
+            write_playlist(os.path.join(new, f"{os.path.basename(target)} ({f.name}).m3u8"),
+                           [(track, base + f.suffix, tags) for track, base, tags in jobs])
         os.makedirs(target, exist_ok=True)
         for file in os.listdir(new):
             place = os.path.join(target, file)
             if file.startswith("cover.") and os.path.exists(place) and not args.force:
                 continue
             os.replace(os.path.join(new, file), place)
-    say(f"{FORMAT} files: {target}")
+    say(f"{' and '.join(f.name for f in formats)} files: {target}")
     return 0
 
 
+def format_list(text):
+    """Read the value of --formats."""
+    names = [name.strip().lower() for name in text.split(",")]
+    if "all" in names:
+        names = list(FORMATS)
+    for name in names:
+        if name not in FORMATS:
+            raise argparse.ArgumentTypeError(
+                f"{name!r} is not one of {', '.join(FORMATS)} and all")
+    return [FORMATS[name] for name in dict.fromkeys(names)]
+
+
 def parse_args():
+    usual = PROG.removeprefix("cd2")
     p = argparse.ArgumentParser(
         prog=PROG, add_help=False, allow_abbrev=False,
         usage=f"{PROG} [OPTION]...",
         description="Rip an audio CD, or a CD image, to a directory of"
-                    f" {FORMAT} files.",
+                    f" {FORMATS[usual].name} files.",
         epilog=f"See the {PROG}(1) man page for details.")
     p.add_argument("-i", "--input", metavar="PATH", default="/dev/sr0",
                    help="CD drive, .cue, .toc or .cdi file (default: /dev/sr0)")
@@ -562,12 +590,12 @@ def parse_args():
                    help="directory for temporary files (default: output DIR)")
     p.add_argument("-n", "--name", metavar="NAME",
                    help="name of the album's directory (default: from the titles)")
-    if FLAC:
-        p.set_defaults(bitrate=None)
-    else:
-        p.add_argument("-b", "--bitrate", metavar="KBITS", type=int, default=192,
-                       help=f"average bitrate in kbit/s, {LOWEST} to {HIGHEST}"
-                            " (default: 192)")
+    p.add_argument("-t", "--formats", metavar="LIST", type=format_list,
+                   default=[FORMATS[usual]],
+                   help=f"formats to make: {', '.join(FORMATS)} or all, separated by"
+                        f" commas (default: {usual})")
+    p.add_argument("-b", "--bitrate", metavar="KBITS", type=int,
+                   help="average bitrate of Opus and MP3 files in kbit/s (default: 192)")
     p.add_argument("-m", "--musicbrainz", action="store_true",
                    help="look up the titles and cover online at MusicBrainz")
     p.add_argument("-c", "--cover", metavar="FILE",
@@ -586,8 +614,16 @@ def parse_args():
     if args.name is not None and (not args.name or "/" in args.name
                                   or args.name.startswith(".")):
         p.error("--name must not be empty, contain '/' or start with '.'")
-    if not FLAC and not LOWEST <= args.bitrate <= HIGHEST:
-        p.error(f"--bitrate must be from {LOWEST} to {HIGHEST}")
+    lossy = [f for f in args.formats if f.lowest]
+    if args.bitrate is None:
+        args.bitrate = 192
+    elif not lossy:
+        p.error("--bitrate does not apply to FLAC, which is lossless")
+    else:
+        lowest, highest = max(f.lowest for f in lossy), min(f.highest for f in lossy)
+        if not lowest <= args.bitrate <= highest:
+            p.error(f"--bitrate must be from {lowest} to {highest} for"
+                    f" {' and '.join(f.name for f in lossy)}")
     return args
 
 

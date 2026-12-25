@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH CD2FLAC 1 2026-12-24 "cd2-tools 0.7.1" "User Commands"
+.TH CD2FLAC 1 2026-12-24 "cd2-tools 0.8.0" "User Commands"
 .SH NAME
 cd2flac \- rip an audio CD to FLAC files
 .SH SYNOPSIS
@@ -49,6 +49,22 @@ Name of the directory for the album (default:
 or
 .I Audio_CD
 or the name of the input file if these are not known).
+.TP
+.BR \-t ", " \-\-formats =\fILIST\fR
+Make files of these formats, with the disc read only once:
+.BR opus ,
+.B mp3
+and
+.BR flac ,
+separated by commas, or
+.B all
+(default:
+.BR flac ).
+They go into the same directory, each with a playlist.
+.TP
+.BR \-b ", " \-\-bitrate =\fIKBITS\fR
+Average bitrate of any Opus and MP3 files, in kbit/s (default: 192).
+This does not apply to FLAC files.
 .TP
 .BR \-m ", " \-\-musicbrainz
 Look up the titles, artists, date, genre and front cover at
@@ -147,6 +163,19 @@ Use a picture of your own, with titles from the disc or cue sheet:
 .PP
 .EX
     cd2flac \-\-cover=front.jpg \-o ~/Music
+.EE
+.PP
+.SS Make several formats at once
+Make Opus, MP3 and FLAC files:
+.PP
+.EX
+    cd2flac \-\-formats=all \-m \-o ~/Music
+.EE
+.PP
+Make two formats from an image:
+.PP
+.EX
+    cd2flac \-t flac,mp3 \-i ~/cdi/My_Album.cdi \-m \-o ~/Music
 .EE
 .PP
 .SH NOTES

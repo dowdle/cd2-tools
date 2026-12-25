@@ -21,6 +21,10 @@ _cd2opus()
             _filedir -d
             return
             ;;
+        -t|--formats)
+            COMPREPLY=($(compgen -W 'all opus mp3 flac opus,mp3 opus,flac mp3,flac' -- "$cur"))
+            return
+            ;;
         -b|--bitrate)
             COMPREPLY=($(compgen -W '65 100 128 160 192 225 245' -- "$cur"))
             return
@@ -31,12 +35,10 @@ _cd2opus()
     esac
     $split && return
 
-    local bitrate='--bitrate= -b'
-    [[ ${words[0]##*/} == cd2flac ]] && bitrate=
-
-    COMPREPLY=($(compgen -W "$bitrate"' --input= --output= --workdir= --name=
+    COMPREPLY=($(compgen -W '--input= --output= --workdir= --name= --formats=
+        --bitrate=
         --artist= --album= --musicbrainz --cover= --genre=
-        --fast --force --help --version -i -o -w -n -m -c -A -a -g -F -f -h -V' -- "$cur"))
+        --fast --force --help --version -i -o -w -n -t -b -m -c -A -a -g -F -f -h -V' -- "$cur"))
     [[ ${COMPREPLY-} == *= ]] && compopt -o nospace
 } &&
     complete -F _cd2opus cd2opus cd2mp3 cd2flac

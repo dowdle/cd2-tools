@@ -176,6 +176,21 @@ class Opus(unittest.TestCase):
             self.assertIn("already has", self.run_tool(tool, "-i", self.cue, status=1))
         self.assertEqual(len(os.listdir(os.path.join(self.dir, "The Band - An Album_ Live"))), 9)
 
+    def test_several_formats(self):
+        self.run_tool("cd2mp3", "-i", self.cue, "-t", "flac,opus,FLAC")
+        album = "The Band - An Album_ Live"
+        files = sorted(os.listdir(os.path.join(self.dir, album)))
+        self.assertEqual(files, [
+            "01 - One_Two.flac", "01 - One_Two.opus", album + " (FLAC).m3u8",
+            album + " (Opus).m3u8", "Track 02.flac", "Track 02.opus"])
+        self.check_audio(album, "01 - One_Two.opus", "Track 02.opus")
+        out = self.run_tool("cd2opus", "-i", self.cue, "--formats=all", status=1)
+        self.assertIn("already has Opus and FLAC files", out)
+        self.run_tool("cd2opus", "-i", self.cue, "--formats=all", "-n", "x", "-b", "128")
+        self.assertEqual(len(os.listdir(os.path.join(self.dir, "x"))), 9)
+        for bad in (["-t", "ogg"], ["-t", ""], ["-t", "all", "-b", "320"], ["-t", "flac", "-b", "128"]):
+            self.run_tool("cd2opus", "-i", self.cue, *bad, status=2)
+
     def test_finished_rip_is_kept(self):
         """A drive's disc must not be read in vain because of an old directory."""
         self.put("image.bin", bytes(150 * S))
@@ -284,12 +299,7 @@ class Opus(unittest.TestCase):
             "MUSICBRAINZ_DISCID": tags["MUSICBRAINZ_DISCID"]})
 
     def check_ids_in_mp3(self, fetch):
-        old = rip.MP3, rip.ENCODER, rip.SUFFIX, rip.FORMAT
-        rip.MP3, rip.ENCODER, rip.SUFFIX, rip.FORMAT = True, "lame", ".mp3", "MP3"
-        try:
-            self.look_up(fetch, "-n", "mp3", "-g", "Mine")
-        finally:
-            rip.MP3, rip.ENCODER, rip.SUFFIX, rip.FORMAT = old
+        self.look_up(fetch, "-n", "mp3", "-g", "Mine", "-t", "mp3")
         path = os.path.join(self.dir, "mp3", "02 - T2.mp3")
         with open(path, "rb") as f:
             data = f.read()
