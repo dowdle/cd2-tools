@@ -1,0 +1,35 @@
+# bash completion for cd2opus and cd2mp3                    -*- shell-script -*-
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+_cd2opus()
+{
+    local cur prev words cword split
+    _init_completion -s || return
+
+    case $prev in
+        -i|--input)
+            _filedir '@(cue|CUE|toc|TOC|cdi|CDI)'
+            [[ $cur == /dev/* ]] &&
+                COMPREPLY+=($(compgen -G "$cur*" | grep -E '^/dev/(sr[0-9]+|cdrom)$'))
+            return
+            ;;
+        -o|--output|-w|--workdir)
+            _filedir -d
+            return
+            ;;
+        -b|--bitrate)
+            COMPREPLY=($(compgen -W '65 100 128 160 192 225 245' -- "$cur"))
+            return
+            ;;
+        -n|--name|-A|--artist|-a|--album|-h|--help|-V|--version)
+            return
+            ;;
+    esac
+    $split && return
+
+    COMPREPLY=($(compgen -W '--input= --output= --workdir= --name= --bitrate=
+        --artist= --album=
+        --fast --force --help --version -i -o -w -n -b -A -a -F -f -h -V' -- "$cur"))
+    [[ ${COMPREPLY-} == *= ]] && compopt -o nospace
+} &&
+    complete -F _cd2opus cd2opus cd2mp3

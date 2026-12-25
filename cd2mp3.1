@@ -1,0 +1,95 @@
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.TH CD2MP3 1 2026-12-24 "cdi-tools 0.3.0" "User Commands"
+.SH NAME
+cd2mp3 \- rip an audio CD to MP3 files
+.SH SYNOPSIS
+.B cd2mp3
+.RI [ OPTION ]...
+.SH DESCRIPTION
+.B cd2mp3
+reads an audio CD with
+.BR cdrdao (1),
+or takes an existing CD image, and encodes each track with
+.BR lame (1).
+The files go into a directory for the album, which appears only when all tracks
+are finished.
+.PP
+Track titles come from the CD\-TEXT of the disc, which few discs have, or from the
+cue sheet.
+Nothing is looked up online.
+Without a title, files are named
+.I Track 01.mp3
+and so on.
+.SH OPTIONS
+.TP
+.BR \-i ", " \-\-input =\fIPATH\fR
+What to rip (default:
+.IR /dev/sr0 ):
+a drive with an audio CD in it, or a
+.IR .cue ,
+.I .toc
+or
+.I .cdi
+image of one.
+.TP
+.BR \-o ", " \-\-output =\fIDIR\fR
+Where to make the directory for the album (default: the current directory).
+.TP
+.BR \-w ", " \-\-workdir =\fIDIR\fR
+Directory for temporary files (default: the output directory).
+Reading a disc needs up to 950 MB here.
+.TP
+.BR \-n ", " \-\-name =\fINAME\fR
+Name of the directory for the album (default:
+.IR "ARTIST \- ALBUM" ,
+or
+.I Audio_CD
+or the name of the input file if these are not known).
+.TP
+.BR \-b ", " \-\-bitrate =\fIKBITS\fR
+Average bitrate to aim for in kbit/s, from 65 to 245 (default: 192).
+The files have a variable bitrate, using the nearest of LAME's ten quality
+levels: the default is
+.BR "\-V 2" ,
+which averages about 190 kbit/s.
+The real average depends on the music.
+.TP
+.BR \-A ", " \-\-artist =\fINAME\fR
+Artist of the album, instead of the one from the disc or cue sheet.
+Tracks with an artist of their own keep it.
+.TP
+.BR \-a ", " \-\-album =\fITITLE\fR
+Title of the album, instead of the one from the disc or cue sheet.
+.TP
+.BR \-F ", " \-\-fast
+Read audio CDs faster, with less error checking.
+Use it for discs in good condition.
+.TP
+.BR \-f ", " \-\-force
+Overwrite existing files.
+Other files in the directory are kept.
+.TP
+.BR \-h ", " \-\-help
+Show a summary of the options and exit.
+.TP
+.BR \-V ", " \-\-version
+Show the version and exit.
+.SH EXIT STATUS
+0 for success, 1 if a step failed, or 2 for invalid usage.
+.SH EXAMPLES
+.EX
+cd2mp3 \-A "Some Artist" \-a "Some Album" \-o ~/Music
+cd2mp3 \-i album.cdi \-b 128 \-o ~/Music
+.EE
+.SH NOTES
+Gaps between tracks are kept, at the end of the track before them.
+Audio hidden before track 1, and data tracks, are left out with a warning.
+.SH COPYRIGHT
+License GPLv3+: GNU GPL version 3 or later.
+This is free software: you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.
+.SH SEE ALSO
+.BR cd2cdi (1),
+.BR cd2opus (1),
+.BR cdrdao (1),
+.BR lame (1)

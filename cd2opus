@@ -1,0 +1,326 @@
+#!/usr/bin/python3 -I
+# cd2opus, cd2mp3 - rip an audio CD to Opus or MP3 files
+# The name it is started by selects the format. Discs are read by cd2cdi's code.
+# SPDX-License-Identifier: GPL-3.0-or-later
+import argparse
+import concurrent.futures
+import importlib.machinery
+import importlib.util
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "cd2cdi")
+_loader = importlib.machinery.SourceFileLoader("cd2cdi", _path)
+cd = importlib.util.module_from_spec(importlib.util.spec_from_loader("cd2cdi", _loader))
+_loader.exec_module(cd)
+MP3 = os.path.basename(sys.argv[0]) == "cd2mp3"
+cd.PROG = PROG = "cd2mp3" if MP3 else "cd2opus"
+FORMAT, ENCODER, SUFFIX = (("MP3", "lame", ".mp3") if MP3
+                           else ("Opus", "opusenc", ".opus"))
+# LAME's variable bitrate levels, and the average bitrate each aims for
+VBR_LEVELS = {245: 0, 225: 1, 190: 2, 175: 3, 165: 4, 130: 5, 115: 6, 100: 7,
+              85: 8, 65: 9}
+LOWEST, HIGHEST = (65, 245) if MP3 else (12, 510)
+Error, say, warn = cd.Error, cd.say, cd.warn
+
+HIDDEN = 5 * 75                 # report audio before track 1 from this length
+
+
+class CdiAudio:
+    """The track data of a CDI file."""
+    def __init__(self, path):
+        self.path = path
+
+    def read(self, start, count):
+        with open(self.path, "rb") as f:
+            f.seek(start * cd.SECTOR)
+            left = count * cd.SECTOR
+            while left:
+                data = f.read(min(left, cd.CHUNK))
+                if not data:
+                    raise Error(f"{self.path} is shorter than expected")
+                yield data
+                left -= len(data)
+
+
+def read_cdi(path):
+    with open(path, "rb") as f:
+        _, table, found = cd.parse_cdi(f)
+    if bad := cd.problems(table, found):
+        raise Error(f"{path} is damaged: " + "; ".join(bad))
+    if found[0]["sector"] != cd.SECTOR:
+        raise Error(f"{path} has {found[0]['sector']}-byte sectors, which are"
+                    " not supported")
+    source = CdiAudio(path)
+    tracks = []
+    for t in found:
+        track = cd.Track(t["session"], t["mode"])
+        track.pregap = t["pregap"]
+        track.parts = [(source, t["position"] // cd.SECTOR, t["total"])]
+        tracks.append(track)
+    return tracks
+
+
+def audio_parts(track):
+    """Return the parts of a track without its pregap."""
+    skip = track.pregap
+    parts = []
+    for source, start, count in track.parts:
+        drop = min(skip, count)
+        skip -= drop
+        if count > drop:
+            parts.append((source, start + drop, count - drop))
+    return parts
+
+
+# --------------------------------------------------------------------- titles
+
+def unquote(text):
+    """Decode a string of a cdrdao TOC, with escapes such as \\351."""
+    raw = re.sub(rb'\\([0-7]{3}|["\\])',
+                 lambda m: bytes([int(m[1], 8) & 255]) if len(m[1]) == 3 else m[1],
+                 text.encode("utf-8", "surrogateescape"))
+    try:
+        return raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", "replace").strip()
+
+
+def read_titles(path):
+    """Return [album, track 1, ...] as dictionaries with title and performer."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if path.lower().endswith(".toc"):
+        text = raw.decode("utf-8", "surrogateescape")
+        text = re.sub(r"^\s*//.*$", "", text, flags=re.M)
+        found = []
+        for part in re.split(r"^\s*TRACK\s+", text, flags=re.M):
+            tags = {}
+            for key, value in re.findall(
+                    r'^\s*(TITLE|PERFORMER)\s+"((?:[^"\\]|\\.)*)"', part, flags=re.M):
+                tags.setdefault(key.lower(), unquote(value))
+            found.append(tags)
+        return found
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252", "replace")
+    found = [{}]
+    for line in text.splitlines():
+        if re.match(r"\s*TRACK\s", line, re.I):
+            found.append({})
+        elif m := re.match(r'\s*(TITLE|PERFORMER)\s+(?:"(.*)"|(.*\S))\s*$', line, re.I):
+            found[-1][m[1].lower()] = (m[2] or m[3] or "").strip()
+    return found
+
+
+def file_name(text):
+    """Make a title safe as a file name, also for Windows and exFAT cards."""
+    text = re.sub(r'[/\\:*?"<>|\x00-\x1f]+', "_", text).strip(" .")
+    while len(text.encode()) > 200:
+        text = text[:-1]
+    return text
+
+
+# ------------------------------------------------------------------- encoding
+
+def opus_command(path, bitrate, tags):
+    command = ["opusenc", "--quiet", "--raw", "--raw-rate", "44100",
+               "--bitrate", str(bitrate)]
+    for key, value in tags.items():
+        command += ["--comment", f"{key}={value}"]
+    return command + ["-", path]
+
+
+def mp3_command(path, bitrate, tags):
+    nearest = min(VBR_LEVELS, key=lambda average: abs(average - bitrate))
+    command = ["lame", "--quiet", "-r", "-s", "44.1", "--bitwidth", "16",
+               "--signed", "--little-endian", "-m", "j",
+               "-V", str(VBR_LEVELS[nearest]), "--add-id3v2", "--id3v2-utf16"]
+    for key, option in (("TITLE", "--tt"), ("ARTIST", "--ta"), ("ALBUM", "--tl")):
+        if key in tags:
+            command += [option, tags[key]]
+    command += ["--tn", f"{tags['TRACKNUMBER']}/{tags['TRACKTOTAL']}"]
+    if "ALBUMARTIST" in tags:
+        command += ["--tv", f"TPE2={tags['ALBUMARTIST']}"]
+    return command + ["-", path]
+
+
+def encode(track, path, bitrate, tags):
+    command = (mp3_command if MP3 else opus_command)(path, bitrate, tags)
+    with tempfile.TemporaryFile() as log:
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log, stderr=log,
+                                 env={**os.environ, "LC_ALL": "C.UTF-8"})
+        try:
+            with child.stdin:
+                for source, start, count in audio_parts(track):
+                    for data in (source.read(start, count) if source
+                                 else [bytes(count * cd.SECTOR)]):
+                        child.stdin.write(data)
+        except BrokenPipeError:
+            pass                                # its exit status tells why
+        except BaseException:
+            child.kill()
+            child.wait()
+            raise
+        if child.wait():
+            log.seek(0)
+            text = log.read().decode("utf-8", "replace").strip()
+            raise Error(f"{ENCODER} failed: {text or child.returncode}")
+
+
+def convert(args):
+    source = args.input
+    for command in (ENCODER, "cdrdao"):
+        if not shutil.which(command) and (command == ENCODER
+                                          or not os.path.isfile(source)):
+            raise Error(f"required command not found: {command}")
+    if not os.path.exists(source):
+        raise Error(f"input not found: {source}")
+    drive = not os.path.isfile(source)
+    extension = os.path.splitext(source)[1].lower()
+    if not drive and extension not in (".cue", ".toc", ".cdi"):
+        raise Error(f"unsupported input: {source} (use a drive, .cue, .toc or .cdi)")
+    if not drive and args.fast:
+        warn("--fast only affects discs in a drive")
+    if args.name and os.path.exists(os.path.join(args.output, args.name)) and not args.force:
+        raise Error(f"{os.path.join(args.output, args.name)} already exists"
+                    " (use --force to overwrite)")
+
+    os.makedirs(args.output, exist_ok=True)
+    workdir = args.workdir or args.output
+    os.makedirs(workdir, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{PROG}.", dir=workdir) as tmp, \
+            tempfile.TemporaryDirectory(prefix=f".{PROG}.", dir=args.output) as new:
+        titles = [{}]
+        if drive:
+            cd.check_disc(source)
+            cd.check_space(workdir, 950_000_000)
+            say(f"Reading audio CD in {source}")
+            toc = cd.rip_cd(os.path.realpath(source), tmp, args.fast)
+            tracks, titles = cd.layout(cd.read_toc(toc)), read_titles(toc)
+        elif extension == ".cdi":
+            tracks = read_cdi(source)
+        else:
+            reader = cd.read_cue if extension == ".cue" else cd.read_toc
+            tracks, titles = cd.layout(reader(source)), read_titles(source)
+        if tracks[-1].session > 1 and not any(t.mode for t in tracks):
+            raise Error("this looks like a Jaguar game CD (audio in more than one"
+                        " session), whose tracks are data")
+        if tracks[0].pregap - cd.PREGAP >= HIDDEN:
+            warn(f"{cd.msf(tracks[0].pregap - cd.PREGAP)} before track 1 is left out")
+
+        titles += [{} for _ in range(len(tracks) + 1 - len(titles))]
+        artist = args.artist or titles[0].get("performer", "")
+        album = args.album or titles[0].get("title", "")
+        name = args.name or file_name(
+            f"{artist} - {album}" if artist and album else album or
+            ("Audio_CD" if drive else os.path.splitext(os.path.basename(source))[0]))
+        target = os.path.join(args.output, name or "Audio_CD")
+        if os.path.exists(target) and not args.force:
+            raise Error(f"{target} already exists (use --name to choose another"
+                        " name, or --force to overwrite)")
+
+        jobs = []
+        for number, track in enumerate(tracks, 1):
+            if track.mode:
+                warn(f"track {number} is data and is left out")
+                continue
+            title = titles[number].get("title", "")
+            performer = titles[number].get("performer") or artist
+            tags = [("TITLE", title or f"Track {number}"), ("ARTIST", performer),
+                    ("ALBUM", album), ("TRACKNUMBER", str(number)),
+                    ("TRACKTOTAL", str(len(tracks)))]
+            if artist and performer != artist:
+                tags.append(("ALBUMARTIST", artist))
+            base = (f"{number:02} - {file_name(title)}" if file_name(title)
+                    else f"Track {number:02}")
+            jobs.append((track, base + SUFFIX,
+                         {key: value for key, value in tags if value}))
+        if not jobs:
+            raise Error("there are no audio tracks")
+
+        say(f"Encoding {len(jobs)} track(s) at about"
+            f" {args.bitrate} kbit/s")
+        # Room for the result, with a margin for the variable bitrate
+        seconds = sum(t.total for t, _, _ in jobs) / 75
+        cd.check_space(args.output, int(seconds * args.bitrate * 1000 / 8 * 1.5) + (1 << 20))
+        with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+            waiting = [pool.submit(encode, track, os.path.join(new, file),
+                                   args.bitrate, tags) for track, file, tags in jobs]
+            try:
+                for (track, file, _), job in zip(jobs, waiting):
+                    job.result()
+                    print(f"    {cd.msf(track.total - track.pregap)[:-3]:>6}  {file}")
+            except BaseException:
+                pool.shutdown(cancel_futures=True)
+                raise
+        os.makedirs(target, exist_ok=True)
+        for _, file, _ in jobs:
+            os.replace(os.path.join(new, file), os.path.join(target, file))
+    say(f"{FORMAT} files: {target}")
+    return 0
+
+
+def parse_args():
+    p = argparse.ArgumentParser(
+        prog=PROG, add_help=False, allow_abbrev=False,
+        usage=f"{PROG} [OPTION]...",
+        description="Rip an audio CD, or a CD image, to a directory of"
+                    f" {FORMAT} files.",
+        epilog=f"See the {PROG}(1) man page for details.")
+    p.add_argument("-i", "--input", metavar="PATH", default="/dev/sr0",
+                   help="CD drive, .cue, .toc or .cdi file (default: /dev/sr0)")
+    p.add_argument("-o", "--output", metavar="DIR", default=".",
+                   help="where to make the album's directory (default: .)")
+    p.add_argument("-w", "--workdir", metavar="DIR",
+                   help="directory for temporary files (default: output DIR)")
+    p.add_argument("-n", "--name", metavar="NAME",
+                   help="name of the album's directory (default: from the titles)")
+    p.add_argument("-b", "--bitrate", metavar="KBITS", type=int, default=192,
+                   help=f"average bitrate in kbit/s, {LOWEST} to {HIGHEST}"
+                        " (default: 192)")
+    p.add_argument("-A", "--artist", metavar="NAME", help="artist of the album")
+    p.add_argument("-a", "--album", metavar="TITLE", help="title of the album")
+    p.add_argument("-F", "--fast", action="store_true",
+                   help="read audio CDs faster, with less error checking")
+    p.add_argument("-f", "--force", action="store_true",
+                   help="overwrite existing files")
+    p.add_argument("-h", "--help", action="help", help="show this help and exit")
+    p.add_argument("-V", "--version", action="version",
+                   version=f"{PROG} (cdi-tools) {cd.VERSION}", help="show the version and exit")
+    args = p.parse_args()
+    if args.name is not None and (not args.name or "/" in args.name
+                                  or args.name.startswith(".")):
+        p.error("--name must not be empty, contain '/' or start with '.'")
+    if not LOWEST <= args.bitrate <= HIGHEST:
+        p.error(f"--bitrate must be from {LOWEST} to {HIGHEST}")
+    return args
+
+
+def main():
+    def stop(*_):
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    sys.stdout.reconfigure(line_buffering=True)
+    args = parse_args()
+    try:
+        return convert(args)
+    except KeyboardInterrupt:
+        print()
+        return 130
+    except (Error, OSError) as e:
+        print(f"{PROG}: error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

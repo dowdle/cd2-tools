@@ -1,12 +1,15 @@
-# cd2cdi
+# cdi-tools
 
-Convert an audio CD to a DiscJuggler `.cdi` image with one command. This is the
+`cd2cdi` converts an audio CD to a DiscJuggler `.cdi` image with one command. This is the
 CD format that the [Atari Jaguar core for MiSTer](https://github.com/MiSTer-devel/Jaguar_MiSTer)
 uses for Jaguar CD games, and for music CDs with the Virtual Light Machine.
 DiscJuggler and Windows are not needed.
 
 It also converts CD images with a cue sheet, including two-session Jaguar games,
 and can examine existing `.cdi` files.
+
+Two more programs, `cd2opus` and `cd2mp3`, rip an audio CD to
+[Opus](https://opus-codec.org/) or MP3 files for listening.
 
 ## Status
 
@@ -16,7 +19,9 @@ This is an early version:
   3.5, apart from the file name and three filler bytes per entry.
 - A 733 MB game image was unpacked to BIN/CUE and converted back with all track
   data unchanged.
-- **Not yet tested:** a real CD drive, and loading the results on a MiSTer.
+- That original image works on a MiSTer.
+- **Not yet tested:** a real CD drive (all programs), and loading an image made
+  by `cd2cdi` on a MiSTer.
 - **Not yet supported:** reading Jaguar game CDs from a drive.
 
 ## Install on Fedora
@@ -24,11 +29,12 @@ This is an early version:
 ```bash
 sudo dnf install rpm-build
 ./build.sh
-sudo dnf install ./rpms/cd2cdi-*.noarch.rpm
+sudo dnf install ./rpms/cdi-tools-*.noarch.rpm
 ```
 
 `./cd2cdi` also works from the source directory. It needs Python 3, and `cdrdao`
-to read discs.
+to read discs. `cd2opus` also needs `opusenc` from `opus-tools`, and
+`cd2mp3` needs `lame`; both need the other programs in the same directory.
 
 ## Use
 
@@ -39,6 +45,20 @@ cd2cdi --check game.cdi            # examine a .cdi file
 ```
 
 See `man cd2cdi` for all options and troubleshooting.
+
+### Opus and MP3 files
+
+```bash
+cd2opus -A "Some Artist" -a "Some Album" -o ~/Music    # the CD in /dev/sr0
+cd2opus -i album.cdi -b 128 -o ~/Music                 # from an image
+cd2mp3 -A "Some Artist" -a "Some Album" -o ~/Music     # MP3 instead
+```
+
+This makes a directory `Some Artist - Some Album` with one file for each track, at
+about 192 kbit/s unless `-b` says otherwise. The bitrate is variable; for MP3 it is
+LAME's nearest quality level (`-V 2`). Track titles come from the disc's CD-TEXT, if
+it has any, or from a cue sheet; nothing is looked up online. Otherwise the files
+are named `Track 01.opus` and so on.
 
 ## The format
 
@@ -61,6 +81,7 @@ MiSTer core's source and a DiscJuggler image:
 
 ```bash
 python3 tests/test_cd2cdi.py
+python3 tests/test_cd2opus.py
 ```
 
 DiscJuggler images in `samples/` are used as well, if there are any.

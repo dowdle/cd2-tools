@@ -12,6 +12,8 @@ rpms/
 
 # Temporary files and logs
 .cd2cdi.*
+.cd2opus.*
+.cd2mp3.*
 *.log
 __pycache__/
 
