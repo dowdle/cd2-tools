@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH CD2OPUS 1 2026-12-24 "cdi-tools 0.4.0" "User Commands"
+.TH CD2OPUS 1 2026-12-24 "cdi-tools 0.5.0" "User Commands"
 .SH NAME
 cd2opus \- rip an audio CD to Opus files
 .SH SYNOPSIS
@@ -13,6 +13,9 @@ or takes an existing CD image, and encodes each track with
 .BR opusenc (1).
 The files go into a directory for the album, which appears only when all tracks
 are finished.
+It also gets a playlist,
+.IR "ALBUM (Opus).m3u8" ,
+and the front cover if there is one, which is embedded in each track too.
 .PP
 Track titles come from the CD\-TEXT of the disc, which few discs have, or from the
 cue sheet.
@@ -52,12 +55,18 @@ Target bitrate in kbit/s, from 12 to 510 (default: 192).
 The bitrate varies with the music, so files can be somewhat larger or smaller.
 .TP
 .BR \-m ", " \-\-musicbrainz
-Look up the titles, artists and date at
+Look up the titles, artists, date and front cover at
 .IR musicbrainz.org ,
 which knows most commercial CDs.
 This sends only an ID calculated from the positions of the tracks.
+The cover comes from its partner, the Cover Art Archive (coverartarchive.org,
+kept by archive.org), which is sent the ID of the album.
 Of several releases with the same disc, the earliest official one is used.
 If the disc is not found or the lookup fails, the other titles are used, if any.
+.TP
+.BR \-c ", " \-\-cover =\fIFILE\fR
+Use this JPEG or PNG picture, of up to 10 MiB, as the front cover.
+A smaller one is better, as every track gets a copy.
 .TP
 .BR \-A ", " \-\-artist =\fINAME\fR
 Artist of the album, instead of the one from the disc or cue sheet.
@@ -119,6 +128,19 @@ Give the artist and album yourself:
 .PP
 .EX
     cd2opus \-A "Some Artist" \-a "Some Album" \-o ~/Music
+.EE
+.PP
+.SS Add a cover
+Get the titles and the cover online:
+.PP
+.EX
+    cd2opus \-m \-o ~/Music
+.EE
+.PP
+Use a picture of your own, with titles from the disc or cue sheet:
+.PP
+.EX
+    cd2opus \-\-cover=front.jpg \-o ~/Music
 .EE
 .PP
 .SS Choose the bitrate

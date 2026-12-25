@@ -35,6 +35,7 @@ VBR_LEVELS = {245: 0, 225: 1, 190: 2, 175: 3, 165: 4, 130: 5, 115: 6, 100: 7,
 LOWEST, HIGHEST = (65, 245) if MP3 else (12, 510)
 Error, say, warn = cd.Error, cd.say, cd.warn
 
+MAX_COVER = 10 << 20            # bytes
 HIDDEN = 5 * 75                 # report audio before track 1 from this length
 
 
@@ -143,18 +144,19 @@ def disc_id(tracks):
 
 
 def fetch(url):
+    """Return what is at a web address, or nothing if it does not exist."""
     request = urllib.request.Request(
         url, headers={"User-Agent": f"cdi-tools/{cd.VERSION}"})
-    for attempt in range(3):
+    for wait in (2, 5, 10, None):
         try:
             with urllib.request.urlopen(request, timeout=20) as reply:
-                return json.load(reply)
+                return reply.read(MAX_COVER + 1)
         except urllib.error.HTTPError as e:
             if e.code == 404:
-                return {}
-            if e.code != 503 or attempt == 2:       # 503: the server is busy
+                return b""
+            if e.code != 503 or not wait:           # 503: the server is busy
                 raise
-            time.sleep(2)
+            time.sleep(wait)
 
 
 def credit(entry):
@@ -167,8 +169,8 @@ def look_up(tracks):
     disc = disc_id(tracks)
     say(f"Looking up disc {disc} at MusicBrainz")
     try:
-        reply = fetch(f"https://musicbrainz.org/ws/2/discid/{disc}"
-                      "?fmt=json&inc=recordings+artist-credits&cdstubs=no")
+        reply = json.loads(fetch(f"https://musicbrainz.org/ws/2/discid/{disc}"
+                      "?fmt=json&inc=recordings+artist-credits&cdstubs=no") or "{}")
         found = []
         for release in reply.get("releases") or []:
             for medium in release.get("media") or []:
@@ -185,6 +187,10 @@ def look_up(tracks):
         if len(release["media"]) > 1:
             album["disc"] = medium["position"]
             album["discs"] = len(release["media"])
+        # Any release of the album will do for the cover, but best this one.
+        album["covers"] = [r["id"] for r, _ in [(release, medium), *found]
+                           if (r.get("cover-art-archive") or {}).get("front")
+                           and (r["title"], credit(r)) == (release["title"], credit(release))]
         titles = [album] + [{} for _ in tracks]
         for t in medium.get("tracks") or []:
             if 0 < t["position"] < len(titles):
@@ -202,6 +208,57 @@ def look_up(tracks):
     return titles
 
 
+def picture_type(data):
+    """Return the file name extension for a picture, or None."""
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    return None
+
+
+def find_cover(path, releases, directory):
+    """Save the front cover in a directory and return its path, or None."""
+    data = b""
+    if path:
+        with open(path, "rb") as f:
+            data = f.read(MAX_COVER + 1)
+    elif releases:
+        say("Getting the cover from the Cover Art Archive")
+        try:
+            for release in list(dict.fromkeys(releases))[:3]:
+                data = fetch(f"https://coverartarchive.org/release/{release}/front-500")
+                if data:
+                    break
+        except (OSError, ValueError) as e:
+            warn(f"could not get the cover ({e})")
+            return None
+    else:
+        return None
+    kind = picture_type(data)
+    if not kind or len(data) > MAX_COVER:
+        problem = "is not a JPEG or PNG picture of up to 10 MiB"
+        if path:
+            raise Error(f"{path} {problem}")
+        warn(f"the cover from the archive {problem}" if data
+             else "the archive has no cover for this album")
+        return None
+    target = os.path.join(directory, "cover" + kind)
+    with open(target, "wb") as f:
+        f.write(data)
+    return target
+
+
+def write_playlist(path, jobs):
+    """Write an extended M3U playlist, in UTF-8."""
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("#EXTM3U\n")
+        for track, file, tags in jobs:
+            seconds = round((track.total - track.pregap) / 75)
+            label = " - ".join(tags[key] for key in ("ARTIST", "TITLE") if key in tags)
+            f.write(f"#EXTINF:{seconds},{' '.join(label.split())}\n{file}\n")
+
+
 def file_name(text):
     """Make a title safe as a file name, also for Windows and exFAT cards."""
     text = re.sub(r'[/\\:*?"<>|\x00-\x1f]+', "_", text).strip(" .")
@@ -212,15 +269,17 @@ def file_name(text):
 
 # ------------------------------------------------------------------- encoding
 
-def opus_command(path, bitrate, tags):
+def opus_command(path, bitrate, tags, cover):
     command = ["opusenc", "--quiet", "--raw", "--raw-rate", "44100",
                "--bitrate", str(bitrate)]
     for key, value in tags.items():
         command += ["--comment", f"{key}={value}"]
+    if cover:
+        command += ["--picture", f"3||||{cover}"]
     return command + ["-", path]
 
 
-def mp3_command(path, bitrate, tags):
+def mp3_command(path, bitrate, tags, cover):
     nearest = min(VBR_LEVELS, key=lambda average: abs(average - bitrate))
     command = ["lame", "--quiet", "-r", "-s", "44.1", "--bitwidth", "16",
                "--signed", "--little-endian", "-m", "j",
@@ -235,11 +294,13 @@ def mp3_command(path, bitrate, tags):
         command += ["--tv", f"TPOS={tags['DISCNUMBER']}/{tags['DISCTOTAL']}"]
     if "ALBUMARTIST" in tags:
         command += ["--tv", f"TPE2={tags['ALBUMARTIST']}"]
+    if cover:
+        command += ["--ti", cover]
     return command + ["-", path]
 
 
-def encode(track, path, bitrate, tags):
-    command = (mp3_command if MP3 else opus_command)(path, bitrate, tags)
+def encode(track, path, bitrate, tags, cover):
+    command = (mp3_command if MP3 else opus_command)(path, bitrate, tags, cover)
     with tempfile.TemporaryFile() as log:
         child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log, stderr=log,
                                  env={**os.environ, "LC_ALL": "C.UTF-8"})
@@ -273,6 +334,10 @@ def convert(args):
     extension = os.path.splitext(source)[1].lower()
     if not drive and extension not in (".cue", ".toc", ".cdi"):
         raise Error(f"unsupported input: {source} (use a drive, .cue, .toc or .cdi)")
+    if args.cover:
+        with open(args.cover, "rb") as f:       # before spending time on the disc
+            if not picture_type(f.read(8)):
+                raise Error(f"{args.cover} is not a JPEG or PNG picture")
     if not drive and args.fast:
         warn("--fast only affects discs in a drive")
     if args.name and os.path.exists(os.path.join(args.output, args.name)) and not args.force:
@@ -342,6 +407,7 @@ def convert(args):
         if not jobs:
             raise Error("there are no audio tracks")
 
+        cover = find_cover(args.cover, titles[0].get("covers"), new)
         say(f"Encoding {len(jobs)} track(s) at about"
             f" {args.bitrate} kbit/s")
         # Room for the result, with a margin for the variable bitrate
@@ -349,7 +415,7 @@ def convert(args):
         cd.check_space(args.output, int(seconds * args.bitrate * 1000 / 8 * 1.5) + (1 << 20))
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
             waiting = [pool.submit(encode, track, os.path.join(new, file),
-                                   args.bitrate, tags) for track, file, tags in jobs]
+                                   args.bitrate, tags, cover) for track, file, tags in jobs]
             try:
                 for (track, file, _), job in zip(jobs, waiting):
                     job.result()
@@ -357,8 +423,10 @@ def convert(args):
             except BaseException:
                 pool.shutdown(cancel_futures=True)
                 raise
+        # Opus and MP3 files may share a directory, so tell their playlists apart.
+        write_playlist(os.path.join(new, f"{os.path.basename(target)} ({FORMAT}).m3u8"), jobs)
         os.makedirs(target, exist_ok=True)
-        for _, file, _ in jobs:
+        for file in os.listdir(new):
             os.replace(os.path.join(new, file), os.path.join(target, file))
     say(f"{FORMAT} files: {target}")
     return 0
@@ -383,7 +451,9 @@ def parse_args():
                    help=f"average bitrate in kbit/s, {LOWEST} to {HIGHEST}"
                         " (default: 192)")
     p.add_argument("-m", "--musicbrainz", action="store_true",
-                   help="look up the titles online at musicbrainz.org")
+                   help="look up the titles and cover online at MusicBrainz")
+    p.add_argument("-c", "--cover", metavar="FILE",
+                   help="use this JPEG or PNG picture as the cover")
     p.add_argument("-A", "--artist", metavar="NAME", help="artist of the album")
     p.add_argument("-a", "--album", metavar="TITLE", help="title of the album")
     p.add_argument("-F", "--fast", action="store_true",

@@ -9,6 +9,7 @@ import contextlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import math
 import os
 import shutil
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import unittest
 import wave
+import zlib
 
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 S = 2352
@@ -24,6 +26,17 @@ sys.dont_write_bytecode = True
 loader = importlib.machinery.SourceFileLoader("cd2opus", os.path.join(TOP, "cd2opus"))
 rip = importlib.util.module_from_spec(importlib.util.spec_from_loader("cd2opus", loader))
 loader.exec_module(rip)
+
+
+def chunk(kind, data):
+    return (len(data).to_bytes(4, "big") + kind + data
+            + zlib.crc32(kind + data).to_bytes(4, "big"))
+
+
+# A PNG of random pixels, over 128 KiB as some covers are
+PICTURE = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", bytes([0, 0, 1, 0, 0, 0, 1, 0, 8, 2, 0, 0, 0]))
+           + chunk(b"IDAT", zlib.compress(b"".join(b"\0" + os.urandom(768) for _ in range(256))))
+           + chunk(b"IEND", b""))
 
 
 def tone(hertz, frames):
@@ -85,7 +98,7 @@ class Opus(unittest.TestCase):
         self.run_tool("cd2opus", "-i", self.cue)
         album = "The Band - An Album_ Live"
         self.assertEqual(sorted(os.listdir(os.path.join(self.dir, album))),
-                         ["01 - One_Two.opus", "Track 02.opus"])
+                         ["01 - One_Two.opus", album + " (Opus).m3u8", "Track 02.opus"])
         self.check_audio(album, "01 - One_Two.opus", "Track 02.opus")
         tags = self.tags(album, "01 - One_Two.opus")
         self.assertEqual((tags["TITLE"], tags["ARTIST"], tags["ALBUM"], tags["TRACKNUMBER"]),
@@ -108,7 +121,11 @@ class Opus(unittest.TestCase):
         self.put("a.cue", text.encode())
         self.run_tool("cd2mp3", "-i", self.cue, "-n", "m")
         self.assertEqual(sorted(os.listdir(os.path.join(self.dir, "m"))),
-                         ["01 - One_Two.mp3", "Track 02.mp3"])
+                         ["01 - One_Two.mp3", "Track 02.mp3", "m (MP3).m3u8"])
+        with open(os.path.join(self.dir, "m", "m (MP3).m3u8"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "#EXTM3U\n"
+                             "#EXTINF:3,Bj\u00f6rk \u6771 - One/Two\n01 - One_Two.mp3\n"
+                             "#EXTINF:3,Guest - Track 2\nTrack 02.mp3\n")
         for file, hertz in (("01 - One_Two.mp3", 441), ("Track 02.mp3", 882)):
             path = os.path.join(self.dir, "m", file)
             wav = os.path.join(self.dir, "x.wav")
@@ -143,6 +160,24 @@ class Opus(unittest.TestCase):
         extra = rip.cd.Track(2, 1)                      # an enhanced CD
         self.assertEqual(rip.disc_id(tracks + [extra]), "xUp1F2NkfP8s8jaeFn_Av3jNEI4-")
 
+    def pictures(self, *path):
+        """Extract the embedded cover and compare it with the one in the directory."""
+        r = subprocess.run(["ffmpeg", "-v", "error", "-i", os.path.join(self.dir, *path),
+                            "-map", "0:v", "-c", "copy", "-f", "image2pipe", "-"],
+                           capture_output=True, check=True)
+        with open(os.path.join(self.dir, path[0], "cover.png"), "rb") as f:
+            self.assertEqual(f.read(), r.stdout)
+        return r.stdout
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_cover_file(self):
+        picture = self.put("My | cover.png", PICTURE)
+        for tool, file in (("cd2opus", "Track 02.opus"), ("cd2mp3", "Track 02.mp3")):
+            self.run_tool(tool, "-i", self.cue, "-n", tool, "-c", picture)
+            self.assertEqual(self.pictures(tool, file), PICTURE)
+        self.run_tool("cd2opus", "-i", self.cue, "-n", "x", "-c", self.cue, status=1)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "x")))
+
     def look_up(self, fetch):
         class Out(io.StringIO):
             def reconfigure(self, **_):
@@ -158,18 +193,29 @@ class Opus(unittest.TestCase):
             rip.fetch, sys.argv = old
 
     def test_musicbrainz(self):
+        asked = []
+
         def fetch(url):
+            if "coverartarchive" in url:
+                asked.append(url.split("/")[-2])
+                return b"" if len(asked) == 1 else PICTURE
             disc = url.split("/")[-1].split("?")[0]
             tracks = [{"position": n, "title": f"T{n}", "artist-credit": [
                 {"name": "A", "joinphrase": " & "}, {"name": "B", "joinphrase": ""}]}
                 for n in (1, 2)]
             media = [{"position": 1, "discs": [{"id": "other"}], "tracks": []},
                      {"position": 2, "discs": [{"id": disc}], "tracks": tracks}]
-            common = {"status": "Official", "artist-credit": [{"name": "A"}], "media": media}
-            return {"releases": [{"title": "Late", "date": "2001", **common},
-                                 {"title": "First", "date": "1994-05-01", **common}]}
+            common = {"status": "Official", "artist-credit": [{"name": "A"}], "media": media,
+                      "cover-art-archive": {"front": True}}
+            return json.dumps({"releases": [
+                {"id": "c", "title": "Late", "date": "2001", **common},
+                {"id": "b", "title": "First", "date": "1999", **common},
+                {"id": "a", "title": "First", "date": "1994-05-01", **common}]})
         self.look_up(fetch)
         album = "A - First (Disc 2)"
+        self.assertEqual(asked, ["a", "b"])
+        if shutil.which("ffmpeg"):
+            self.assertEqual(self.pictures(album, "01 - T1.opus"), PICTURE)
         self.check_audio(album, "01 - T1.opus", "02 - T2.opus")
         tags = self.tags(album, "02 - T2.opus")
         self.assertEqual([tags[k] for k in ("TITLE", "ARTIST", "ALBUMARTIST", "DATE",
@@ -179,11 +225,12 @@ class Opus(unittest.TestCase):
     def test_musicbrainz_failures_keep_other_titles(self):
         def offline(url):
             raise OSError("no network")
-        for fetch, text in ((offline, "no network"), (lambda url: {}, "does not know"),
-                            (lambda url: {"releases": [3]}, "failed")):
+        for fetch, text in ((offline, "no network"), (lambda url: b"", "does not know"),
+                            (lambda url: b'{"releases": [3]}', "failed"),
+                            (lambda url: b"<html>", "failed")):
             self.assertIn(text, self.look_up(fetch))
             album = os.path.join(self.dir, "The Band - An Album_ Live")
-            self.assertEqual(len(os.listdir(album)), 2)
+            self.assertEqual(len(os.listdir(album)), 3)
             shutil.rmtree(album)
 
     def test_toc_titles(self):

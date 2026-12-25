@@ -50,7 +50,7 @@ See `man cd2cdi` for all options and troubleshooting.
 
 ```bash
 cd2opus -A "Some Artist" -a "Some Album" -o ~/Music    # the CD in /dev/sr0
-cd2opus -m -o ~/Music                                  # look up the titles
+cd2opus -m -o ~/Music                                  # look up titles and cover
 cd2opus -i album.cdi -b 128 -o ~/Music                 # from an image
 cd2mp3 -A "Some Artist" -a "Some Album" -o ~/Music     # MP3 instead
 ```
@@ -62,6 +62,10 @@ it has any, or from a cue sheet. With `-m` they are looked up at
 [MusicBrainz](https://musicbrainz.org/), which sends it an ID calculated from the
 track positions; nothing goes online otherwise. Without titles the files are named
 `Track 01.opus` and so on.
+
+The directory also gets a playlist (`.m3u8`). With `-m`, the front cover comes from
+the [Cover Art Archive](https://coverartarchive.org/); `-c front.jpg` uses a picture
+of your own. It is saved as `cover.jpg` or `cover.png` and embedded in each track.
 
 ## The format
 

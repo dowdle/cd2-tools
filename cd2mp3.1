@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH CD2MP3 1 2026-12-24 "cdi-tools 0.4.0" "User Commands"
+.TH CD2MP3 1 2026-12-24 "cdi-tools 0.5.0" "User Commands"
 .SH NAME
 cd2mp3 \- rip an audio CD to MP3 files
 .SH SYNOPSIS
@@ -13,6 +13,9 @@ or takes an existing CD image, and encodes each track with
 .BR lame (1).
 The files go into a directory for the album, which appears only when all tracks
 are finished.
+It also gets a playlist,
+.IR "ALBUM (MP3).m3u8" ,
+and the front cover if there is one, which is embedded in each track too.
 .PP
 Track titles come from the CD\-TEXT of the disc, which few discs have, or from the
 cue sheet.
@@ -56,12 +59,18 @@ which averages about 190 kbit/s.
 The real average depends on the music.
 .TP
 .BR \-m ", " \-\-musicbrainz
-Look up the titles, artists and date at
+Look up the titles, artists, date and front cover at
 .IR musicbrainz.org ,
 which knows most commercial CDs.
 This sends only an ID calculated from the positions of the tracks.
+The cover comes from its partner, the Cover Art Archive (coverartarchive.org,
+kept by archive.org), which is sent the ID of the album.
 Of several releases with the same disc, the earliest official one is used.
 If the disc is not found or the lookup fails, the other titles are used, if any.
+.TP
+.BR \-c ", " \-\-cover =\fIFILE\fR
+Use this JPEG or PNG picture, of up to 10 MiB, as the front cover.
+A smaller one is better, as every track gets a copy.
 .TP
 .BR \-A ", " \-\-artist =\fINAME\fR
 Artist of the album, instead of the one from the disc or cue sheet.
@@ -123,6 +132,19 @@ Give the artist and album yourself:
 .PP
 .EX
     cd2mp3 \-A "Some Artist" \-a "Some Album" \-o ~/Music
+.EE
+.PP
+.SS Add a cover
+Get the titles and the cover online:
+.PP
+.EX
+    cd2mp3 \-m \-o ~/Music
+.EE
+.PP
+Use a picture of your own, with titles from the disc or cue sheet:
+.PP
+.EX
+    cd2mp3 \-\-cover=front.jpg \-o ~/Music
 .EE
 .PP
 .SS Choose the bitrate
