@@ -38,6 +38,15 @@ This is an early version:
 
 ## Install on Fedora
 
+Download the `noarch.rpm` file from the
+[releases page](https://github.com/dowdle/cd2-tools/releases) and install it:
+
+```bash
+sudo dnf install ./cd2-tools-*.noarch.rpm
+```
+
+Or build the package yourself:
+
 ```bash
 sudo dnf install rpm-build
 ./build.sh
