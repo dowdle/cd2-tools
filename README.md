@@ -16,7 +16,7 @@ CD format that the [Atari Jaguar core for MiSTer](https://github.com/MiSTer-deve
 uses for Jaguar CD games, and for music CDs with the Virtual Light Machine.
 DiscJuggler and Windows are not needed.
 
-It also converts CD images with a cue sheet, including two-session Jaguar games,
+It also converts folders of music files, and CD images with a cue sheet, including two-session Jaguar games,
 and can examine existing `.cdi` files.
 
 ## Status
@@ -29,6 +29,8 @@ This is an early version:
   data unchanged.
 - That original image works on a MiSTer.
 - A music CD read from a real drive with `cd2cdi` works in the Jaguar core on a
+  MiSTer.
+- CDIs made from albums in FLAC, WAV, Ogg and MP3 format play in the Jaguar core on a
   MiSTer.
 - `cd2opus` was used successfully by the author.
 - **Not yet tested:** `cd2flac` with a real CD.
@@ -52,10 +54,18 @@ same directory.
 ```bash
 cd2cdi -n My_Album -o ~/cdi        # the audio CD in /dev/sr0
 cd2cdi -i album.cue -o ~/cdi       # a CD image (.cue with .bin or .wav files)
+cd2cdi -i ~/Music -o ~/cdi -d      # list the images music files would make
+cd2cdi -i ~/Music -o ~/cdi         # one image for each album folder
 cd2cdi --check game.cdi            # examine a .cdi file
 ```
 
 See `man cd2cdi` for all options and troubleshooting.
+
+For music files (MP3, FLAC, Ogg, M4A, WAV and so on), which need `ffmpeg`,
+`Artist/Album` becomes `Artist - Album.cdi`. Tracks follow their track number tags,
+or else their file names, and no gaps are added. An album in one file is divided by
+its `.cue` sheet, albums over 80 minutes become several discs, and albums that are
+already converted are skipped.
 
 ### Opus, MP3 and FLAC files
 

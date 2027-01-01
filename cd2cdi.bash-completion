@@ -28,7 +28,7 @@ _cd2cdi()
     $split && return
 
     COMPREPLY=($(compgen -W '--input= --output= --workdir= --name= --check=
-        --fast --force --help --version -i -o -w -n -c -F -f -h -V' -- "$cur"))
+        --dry-run --fast --force --help --version -i -o -w -n -c -d -F -f -h -V' -- "$cur"))
     [[ ${COMPREPLY-} == *= ]] && compopt -o nospace
 } &&
     complete -F _cd2cdi cd2cdi

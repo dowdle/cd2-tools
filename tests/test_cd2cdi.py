@@ -244,5 +244,91 @@ class Check(Base):
             self.skipTest("no DiscJuggler image in samples/")
 
 
+class Music(Base):
+    """Directories of music files, made with ffmpeg."""
+    def wav(self, name, data, rate=44100):
+        path = os.path.join(self.dir, "m", name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with wave.open(path, "wb") as w:
+            w.setparams((2, 2, rate, 0, "NONE", ""))
+            w.writeframes(data)
+        return path
+
+    def music(self, *args, status=0):
+        return self.run_tool("-i", os.path.join(self.dir, "m"),
+                             "-o", os.path.join(self.dir, "o"), *args, status=status)
+
+    def result(self, name):
+        with open(os.path.join(self.dir, "o", name + ".cdi"), "rb") as f:
+            version, table, tracks = cd.parse_cdi(f)
+            self.assertEqual(cd.problems(table, tracks), [])
+            f.seek(0)
+            return f.read(table), tracks
+
+    def test_gapless_album_and_order(self):
+        data = noise(900, 20)
+        cuts = [0, 300 * S + 1000, 650 * S - 400, len(data)]
+        for n, name in enumerate(("1 a", "2 b", "10 c")):
+            self.wav(f"Artist/Artist - Album/{name}.wav", data[cuts[n]:cuts[n + 1]])
+        self.wav("Artist/Artist - Album/._1 a.wav", b"")
+        self.music()
+        got, t = self.result("Artist - Album")
+        self.assertEqual(got, bytes(150 * S) + data)
+        self.assertEqual([x["start"] + x["pregap"] for x in t], [150, 450, 800])
+        self.assertIn("Already converted", self.music())
+        self.assertEqual(os.listdir(os.path.join(self.dir, "o")), ["Artist - Album.cdi"])
+
+    def test_tags_formats_and_bad_album(self):
+        for track, name, kind in ((2, "a", "flac"), (1, "b", "mp3")):
+            subprocess.run(
+                ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                 f"sine=d={4 + track}", "-metadata", f"track={track}",
+                 os.path.join(self.dir, f"{name}.{kind}")], check=True)
+            os.makedirs(os.path.join(self.dir, "m", "Tags"), exist_ok=True)
+            os.rename(os.path.join(self.dir, f"{name}.{kind}"),
+                      os.path.join(self.dir, "m", "Tags", f"{name}.{kind}"))
+        os.makedirs(os.path.join(self.dir, "m", "Bad"))
+        self.put("m/Bad/x.mp3", b"junk" * 500)
+        self.assertIn("1 made, 0 already there, 1 failed", self.music(status=1))
+        _, t = self.result("Tags")
+        self.assertEqual([x["length"] // 75 for x in t], [5, 6])
+
+    def test_cue_sheet_beside_one_file(self):
+        data = noise(900, 21)
+        self.wav("Live/album.wav", data)
+        self.put("m/Live/album.cue", 'FILE "album.wav" WAVE\nTRACK 01 AUDIO\n'
+                 "INDEX 01 00:00:00\nTRACK 02 AUDIO\nINDEX 00 00:05:00\n"
+                 "INDEX 01 00:06:10\n")
+        self.music("-n", "Other")
+        got, t = self.result("Other")
+        self.assertEqual(got, bytes(150 * S) + data)
+        self.assertEqual([x["length"] for x in t], [460, 440])
+
+    def test_split(self):
+        def tracks(*lengths, disc=1):
+            return [{"path": str(n), "start": 0, "end": None, "length": n, "disc": disc}
+                    for n in lengths]
+        def lengths(discs):
+            return [[t["length"] for t in d] for d in discs]
+        limit = cd.CD_FRAMES
+        self.assertEqual(lengths(cd.split_album(tracks(limit - 5, 5))), [[limit - 5, 5]])
+        self.assertEqual(lengths(cd.split_album(tracks(limit - 5, 6))), [[limit - 5], [6]])
+        two = tracks(limit - 9, 1) + tracks(5, 6, disc=2)
+        self.assertEqual(lengths(cd.split_album(two)), [[limit - 9, 1], [5, 6]])
+        self.assertEqual(lengths(cd.split_album(tracks(3, limit + 7, 4))),
+                         [[3], [limit], [7, 4]])
+        self.assertEqual([len(d) for d in cd.split_album(tracks(*[1] * 120))], [99, 21])
+
+    def test_refusals_and_dry_run(self):
+        os.makedirs(os.path.join(self.dir, "m"))
+        self.music(status=1)
+        a = self.wav("A/1.wav", noise(300, 22), 48000)
+        self.wav("B/1.wav", noise(300, 23))
+        self.assertIn("2 CDIs would be made", self.music("--dry-run"))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "o")))
+        self.music("-n", "X", status=1)
+        self.run_tool("-i", a, "-o", self.dir, status=1)
+
+
 if __name__ == "__main__":
     unittest.main()

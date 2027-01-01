@@ -1,10 +1,13 @@
 #!/usr/bin/python3 -I
-# cd2cdi - convert a CD to a DiscJuggler .cdi image for the MiSTer Jaguar core
+# cd2cdi - convert a CD or music files to a DiscJuggler .cdi image for the MiSTer Jaguar core
 # SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
 import array
+import concurrent.futures
 import fcntl
 import hashlib
+import itertools
+import json
 import os
 import re
 import shutil
@@ -18,7 +21,7 @@ import time
 import wave
 
 PROG = "cd2cdi"
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 
 SECTOR = 2352
 CHUNK = SECTOR * 512
@@ -595,10 +598,341 @@ def check_space(directory, need):
                     f" have {free >> 20} MiB")
 
 
+def make_cdi(tracks, directory, name, brief=False):
+    """Write and verify a CDI, which gets its name only when it is good."""
+    target = os.path.join(directory, name + ".cdi")
+    check_space(directory, sum(t.total for t in tracks) * SECTOR + (1 << 20))
+    if not brief:
+        say("Creating CDI")
+    fd, partial = tempfile.mkstemp(prefix=f".{PROG}.", suffix=".cdi", dir=directory)
+    try:
+        with os.fdopen(fd, "w+b") as out:
+            digest = write_cdi(tracks, out, name + ".cdi")
+            if not brief:
+                say("Verifying CDI")
+            version, found = verify(out, digest)
+            if not brief:
+                show(version, found)
+            if found[-1]["session"] > 1:
+                report_header(find_header(out, found))
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(partial, 0o666 & ~umask)
+        os.replace(partial, target)
+    except BaseException:
+        os.unlink(partial)
+        raise
+    say(f"CDI: {target}")
+
+
+# --------------------------------------------------------------- music files
+
+AUDIO = set("""aac ac3 aif aifc aiff alac ape caf dff dsf dts flac m4a m4b mka mp2
+mp3 mpc oga ogg opus shn tta wav wave wma wv""".split())
+CD_FRAMES = 359250              # 79:50, a little less than an 80-minute CD
+CD_TRACKS = 99
+
+
+def is_audio(name):
+    return not name.startswith(".") and name.rpartition(".")[2].lower() in AUDIO
+
+
+def natural(text):
+    return [(0, int(p), "") if p.isdecimal() else (1, 0, p)
+            for p in re.split(r"(\d+)", text.casefold()) if p]
+
+
+def probe(path):
+    """Return the length in CD frames, disc and track number of a music file."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-of", "json",
+         "-show_entries", "format=duration:format_tags:stream=duration,"
+         "sample_fmt,sample_rate:stream_tags", "file:" + path],
+        stdin=subprocess.DEVNULL, capture_output=True)
+    try:
+        info = json.loads(result.stdout or b"{}")
+    except ValueError:
+        info = {}
+    if not info.get("streams"):
+        raise Error(f"cannot read the audio in {os.path.basename(path)}")
+    stream, form = info["streams"][0], info.get("format", {})
+    tags = {k.lower(): v for d in (stream, form)
+            for k, v in d.get("tags", {}).items()}
+
+    def number(*names):
+        for name in names:
+            if m := re.match(r"\s*(\d+)", tags.get(name, "")):
+                return int(m[1])
+        return None
+
+    try:
+        seconds = float(stream.get("duration") or form.get("duration") or 0)
+    except ValueError:
+        seconds = 0
+    return {"path": path, "length": round(seconds * 75),
+            "disc": number("disc", "discnumber") or 1,
+            "track": number("track", "tracknumber"),
+            "exact": stream.get("sample_fmt") in ("s16", "s16p")
+            and stream.get("sample_rate") == "44100"}
+
+
+def cue_starts(directory, names, music):
+    """For an album in one file with a cue sheet, return the track starts."""
+    if len(music) != 1:
+        return None
+    for name in sorted(names):
+        if name.startswith(".") or not name.lower().endswith(".cue"):
+            continue
+        with open(os.path.join(directory, name), "rb") as f:
+            data = f.read(1 << 20)
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("latin-1")
+        if len(re.findall(r"^\s*FILE\s", text, flags=re.M | re.I)) != 1:
+            continue
+        starts = [frames(m) for m in re.findall(
+            r"^\s*INDEX\s+0?1\s+(\d+:\d+:\d+)", text, flags=re.M | re.I)]
+        if len(starts) > 1 and starts == sorted(set(starts)):
+            return [0] + starts[1:]     # keep anything before track 1
+    return None
+
+
+def file_name(text):
+    """Make a name that is also valid on the exFAT card of a MiSTer."""
+    text = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", text)
+    text = os.fsencode(text)[:180].decode("utf-8", "ignore")
+    return text.strip(" ").lstrip(".").rstrip(". ") or "Album"
+
+
+def album_name(top, directory):
+    """Artist/Album becomes "Artist - Album"."""
+    relative = os.path.relpath(directory, top)
+    if relative == ".":
+        return file_name(os.path.basename(top))
+    parts = []
+    for part in relative.split(os.sep):
+        if parts and part.casefold().startswith(parts[-1].casefold()):
+            parts.pop()                 # Artist/Artist - Album
+        parts.append(part)
+    return file_name(" - ".join(parts))
+
+
+def split_album(tracks):
+    """Divide tracks (path, start, end, length, disc) among CDs."""
+    whole = (sum(t["length"] for t in tracks) <= CD_FRAMES
+             and len(tracks) <= CD_TRACKS)
+    discs = [[]]
+    used = 0
+    for track in tracks:
+        # A track that is too long for any CD is cut into parts.
+        while track["length"] > CD_FRAMES:
+            cut = track["start"] + CD_FRAMES
+            if discs[-1]:
+                discs.append([])
+            discs[-1].append({**track, "end": cut, "length": CD_FRAMES})
+            discs.append([])
+            used = 0
+            track = {**track, "start": cut, "length": track["length"] - CD_FRAMES}
+        if discs[-1] and (used + track["length"] > CD_FRAMES
+                          or len(discs[-1]) == CD_TRACKS
+                          or not whole and track["disc"] != discs[-1][-1]["disc"]):
+            discs.append([])
+            used = 0
+        discs[-1].append(track)
+        used += track["length"]
+    return [d for d in discs if d]
+
+
+def plan_albums(top, name):
+    """Find the albums below a directory; return the CDs to make."""
+    albums = []
+
+    def unreadable(error):
+        warn(f"cannot look in {error.filename}: {error.strerror}")
+
+    for directory, subdirs, names in os.walk(top, onerror=unreadable):
+        subdirs[:] = sorted((d for d in subdirs if not d.startswith(".")), key=natural)
+        music = sorted(filter(is_audio, names), key=natural)
+        if music:
+            albums.append((directory, names, music))
+    if name and len(albums) > 1:
+        raise Error(f"--name needs a single album, but {top} has {len(albums)}")
+    result = []
+    taken = set()
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for directory, names, music in albums:
+            title = name or album_name(top, directory)
+            base, n = title, 1
+            while title.casefold() in taken:
+                n += 1
+                title = f"{base} ({n})"
+            taken.add(title.casefold())
+            try:
+                files = list(pool.map(
+                    probe, (os.path.join(directory, m) for m in music)))
+                keys = [(f["disc"], f["track"]) for f in files]
+                if None not in (f["track"] for f in files) and len(set(keys)) == len(keys):
+                    files.sort(key=lambda f: (f["disc"], f["track"]))
+                else:                       # no usable numbers: go by file name
+                    for f in files:
+                        f["disc"] = 1
+                tracks = [{**f, "start": 0, "end": None} for f in files]
+                starts = cue_starts(directory, names, music)
+                if starts and starts[-1] < files[0]["length"]:
+                    ends = starts[1:] + [None]
+                    tracks = [{**files[0], "start": a, "end": b,
+                               "length": (b or files[0]["length"]) - a}
+                              for a, b in zip(starts, ends)]
+                discs = split_album(tracks)
+            except (Error, OSError, ValueError) as e:
+                warn(f"{directory}: {e}")
+                result.append({"name": title, "tracks": []})
+                continue
+            for i, disc in enumerate(discs, 1):
+                part = f"{title} (Disc {i})" if len(discs) > 1 else title
+                result.append({"name": part, "tracks": disc})
+                taken.add(part.casefold())
+    return result
+
+
+def decode(tracks, out):
+    """Append consecutive tracks from one file to out; return their lengths."""
+    path, start = tracks[0]["path"], tracks[0]["start"]
+    label = os.path.basename(path)
+    command = ["ffmpeg", "-nostdin", "-v", "error", "-i", "file:" + path,
+               "-map", "0:a:0", "-ac", "2"]
+    if not tracks[0]["exact"]:
+        command += ["-af", "aresample=44100:osf=s16:dither_method=triangular"]
+    command += ["-ar", "44100", "-c:a", "pcm_s16le", "-f", "s16le", "-"]
+    lengths = []
+    with tempfile.TemporaryFile() as log:
+        child = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=log)
+        complete = False
+        try:
+            def pump(size, target):
+                """Move up to size bytes, or everything if size is None."""
+                done = 0
+                while size is None or done < size:
+                    data = child.stdout.read(
+                        1 << 20 if size is None else min(1 << 20, size - done))
+                    if not data:
+                        break
+                    if target:
+                        target.write(data)
+                    done += len(data)
+                return done
+
+            pump(start * SECTOR, None)
+            for track in tracks:
+                size = (None if track["end"] is None
+                        else (track["end"] - track["start"]) * SECTOR)
+                lengths.append(pump(size, out))
+            complete = tracks[-1]["end"] is None
+        finally:
+            if not complete:
+                child.kill()                # the rest goes on another CD
+            child.stdout.close()
+            status = child.wait()
+        log.seek(0)
+        messages = log.read().decode("utf-8", "replace").strip().splitlines()
+    if complete and status:
+        raise Error(f"cannot decode {label}: {(messages or ['unknown error'])[-1]}")
+    if not all(lengths):
+        raise Error(f"no audio in part of {label}")
+    if complete and messages:
+        warn(f"{label} may be damaged: {messages[0]}")
+    if sum(lengths) < (sum(t["length"] for t in tracks) - 150) * SECTOR:
+        warn(f"{label} is shorter than it should be; it may be damaged")
+    return lengths
+
+
+def build_album(tracks, cue):
+    """Write one planned CD as a cue sheet and an image."""
+    image = os.path.splitext(cue)[0] + ".bin"
+    lines = []
+    position = 0
+    with open(image, "wb") as out:
+        for _, group in itertools.groupby(tracks, key=lambda t: t["path"]):
+            group = list(group)
+            for track, length in zip(group, decode(group, out)):
+                # The audio runs on without padding, so that albums without
+                # pauses stay that way; tracks start at the nearest CD frame.
+                at = (position + SECTOR // 2) // SECTOR
+                position += length
+                seconds = length // (SECTOR * 75)
+                print(f"    Track {len(lines) + 1:2}  {seconds // 60:3}:{seconds % 60:02}"
+                      f"  {os.path.basename(track['path'])}", flush=True)
+                lines.append(f"  TRACK {len(lines) + 1:02} AUDIO\n    INDEX 01 "
+                             f"{at // 4500:02}:{at // 75 % 60:02}:{at % 75:02}\n")
+        out.write(bytes(-position % SECTOR))
+    total = -(-position // SECTOR)
+    if total > 99 * 4500:
+        raise Error("this is too long for a CD")
+    if total > 80 * 4500:
+        warn("this is longer than a real CD (80 minutes), and may not play")
+    with open(cue, "w", encoding="utf-8") as f:
+        f.write(f'FILE "{os.path.basename(image)}" BINARY\n' + "".join(lines))
+
+
+def convert_music(args):
+    """Convert directories of music files: one CDI per album."""
+    for command in ("ffmpeg", "ffprobe"):
+        if not shutil.which(command):
+            raise Error(f"required command for music files not found: {command}")
+    top = os.path.realpath(args.input)
+    say(f"Looking for music in {top}")
+    albums = plan_albums(top, args.name)
+    if not albums:
+        raise Error(f"no music files in {top}")
+    workdir = args.workdir or args.output
+    if not args.dry_run:
+        os.makedirs(args.output, exist_ok=True)
+        os.makedirs(workdir, exist_ok=True)
+    made = skipped = failed = 0
+    for number, album in enumerate(albums, 1):
+        name, tracks = album["name"], album["tracks"]
+        length = sum(t["length"] for t in tracks)
+        target = os.path.join(args.output, name + ".cdi")
+        if not tracks:
+            warn(f"skipping {name}, because of the problem above")
+            failed += 1
+            continue
+        if args.dry_run:
+            print(f"{len(tracks):3} tracks {length // 4500:3}:{length // 75 % 60:02}"
+                  f"  {name}.cdi")
+            continue
+        say(f"[{number}/{len(albums)}] {name}")
+        if os.path.exists(target) and not args.force:
+            say("Already converted (use --force to convert it again)")
+            skipped += 1
+            continue
+        try:
+            with tempfile.TemporaryDirectory(prefix=f".{PROG}.", dir=workdir) as tmp:
+                check_space(workdir, length * SECTOR + (50 << 20))
+                cue = os.path.join(tmp, "image.cue")
+                build_album(tracks, cue)
+                make_cdi(layout(read_cue(cue)), args.output, name, brief=True)
+            made += 1
+        except (Error, OSError) as e:
+            warn(f"{name} was not converted: {e}")
+            failed += 1
+    if args.dry_run:
+        say(f"{len(albums) - failed} CDIs would be made")
+    else:
+        say(f"Finished: {made} made, {skipped} already there, {failed} failed")
+    return 1 if failed else 0
+
+
 def convert(args):
     source = args.input
     if not os.path.exists(source):
         raise Error(f"input not found: {source}")
+    if os.path.isdir(source):
+        return convert_music(args)
+    if args.dry_run:
+        raise Error("--dry-run only works with a directory of music files")
     drive = not os.path.isfile(source)
     extension = os.path.splitext(source)[1].lower()
     if drive:
@@ -606,8 +940,10 @@ def convert(args):
             raise Error("required command not found: cdrdao")
     elif extension == ".cdi":
         raise Error(f"{source} is already a CDI; use --check to examine it")
+    elif is_audio(os.path.basename(source)):
+        raise Error("for music files, give the directory that they are in")
     elif extension not in (".cue", ".toc"):
-        raise Error(f"unsupported input: {source} (use a drive, .cue or .toc)")
+        raise Error(f"unsupported input: {source} (use a drive, .cue, .toc or a directory of music)")
     elif args.fast:
         warn("--fast only affects discs in a drive")
 
@@ -629,26 +965,7 @@ def convert(args):
         else:
             entries = read_cue(source) if extension == ".cue" else read_toc(source)
         tracks = layout(entries)
-        check_space(args.output, sum(t.total for t in tracks) * SECTOR + (1 << 20))
-        say("Creating CDI")
-        fd, partial = tempfile.mkstemp(prefix=f".{PROG}.", suffix=".cdi",
-                                       dir=args.output)
-        try:
-            with os.fdopen(fd, "w+b") as out:
-                digest = write_cdi(tracks, out, name + ".cdi")
-                say("Verifying CDI")
-                version, found = verify(out, digest)
-                show(version, found)
-                if found[-1]["session"] > 1:
-                    report_header(find_header(out, found))
-            umask = os.umask(0)
-            os.umask(umask)
-            os.chmod(partial, 0o666 & ~umask)
-            os.replace(partial, target)
-        except BaseException:
-            os.unlink(partial)
-            raise
-    say(f"CDI: {target}")
+        make_cdi(tracks, args.output, name)
     return 0
 
 
@@ -656,11 +973,12 @@ def parse_args():
     p = argparse.ArgumentParser(
         prog=PROG, add_help=False, allow_abbrev=False,
         usage=f"{PROG} [OPTION]...\n       {PROG} --check FILE",
-        description="Convert an audio CD, or a CD image, to a DiscJuggler .cdi"
-                    " image for the MiSTer Atari Jaguar core.",
+        description="Convert an audio CD, a CD image, or music files to a"
+                    " DiscJuggler .cdi image for the MiSTer Atari Jaguar core.",
         epilog=f"See the {PROG}(1) man page for details.")
     p.add_argument("-i", "--input", metavar="PATH", default="/dev/sr0",
-                   help="CD drive, .cue or .toc file (default: /dev/sr0)")
+                   help="CD drive, .cue or .toc file, or directory of music files,"
+                        " for one image per album (default: /dev/sr0)")
     p.add_argument("-o", "--output", metavar="DIR", default=".",
                    help="directory for the finished file (default: .)")
     p.add_argument("-w", "--workdir", metavar="DIR",
@@ -670,6 +988,8 @@ def parse_args():
                         " name of the input file)")
     p.add_argument("-c", "--check", metavar="FILE",
                    help="examine a .cdi file instead of making one")
+    p.add_argument("-d", "--dry-run", action="store_true",
+                   help="only list the images that music files would make")
     p.add_argument("-F", "--fast", action="store_true",
                    help="read audio CDs faster, with less error checking")
     p.add_argument("-f", "--force", action="store_true",

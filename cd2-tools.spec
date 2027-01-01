@@ -1,5 +1,5 @@
 Name:           cd2-tools
-Version:        0.8.0
+Version:        0.9.0
 Release:        1%{?dist}
 Summary:        Convert CDs to Opus, MP3, FLAC, or CDI images for MiSTer
 
@@ -20,12 +20,15 @@ BuildRequires:  python3
 BuildRequires:  opus-tools
 BuildRequires:  lame
 BuildRequires:  flac
+BuildRequires:  /usr/bin/ffmpeg
 
 Requires:       python3
 Requires:       cdrdao
 Requires:       opus-tools
 Requires:       lame
 Requires:       flac
+# For cd2cdi with music files only
+Recommends:     /usr/bin/ffmpeg
 Recommends:     bash-completion
 # Earlier names of this package
 Provides:       cdi-tools = %{version}-%{release}
@@ -36,7 +39,7 @@ Obsoletes:      cd2cdi < 0.3.0
 %description
 cd2cdi reads an audio CD, or converts a CD image with a cue sheet, to a
 DiscJuggler .cdi image, as used by the Atari Jaguar core for MiSTer. It can also
-examine existing .cdi files.
+examine existing .cdi files, and turn folders of music files into images.
 
 The package also has cd2opus, cd2mp3 and cd2flac, which rip audio CDs to
 Opus, MP3 and FLAC files.

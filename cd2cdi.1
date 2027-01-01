@@ -1,7 +1,7 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH CD2CDI 1 2026-12-24 "cd2-tools 0.8.0" "User Commands"
+.TH CD2CDI 1 2026-12-31 "cd2-tools 0.9.0" "User Commands"
 .SH NAME
-cd2cdi \- convert a CD to a DiscJuggler CDI image for the MiSTer Jaguar core
+cd2cdi \- convert a CD or music files to a DiscJuggler CDI image for the MiSTer Jaguar core
 .SH SYNOPSIS
 .B cd2cdi
 .RI [ OPTION ]...
@@ -17,6 +17,9 @@ or takes an existing CD image, and writes a
 image in the format of DiscJuggler 3.5.
 The Atari Jaguar core for MiSTer needs this format for Jaguar CD games, and for
 audio CDs played with the Virtual Light Machine.
+.PP
+A directory of music files becomes one image per album; see
+.BR "MUSIC FILES" .
 .PP
 The new image is read back and compared with the source before it appears under
 its final name.
@@ -35,7 +38,8 @@ file with its BIN or WAV files, or a
 .I .toc
 file made by
 .B cdrdao read\-cd
-from an audio CD.
+from an audio CD, or a directory with music files in it or in directories below
+it.
 .TP
 .BR \-o ", " \-\-output =\fIDIR\fR
 Directory for the finished file, created if needed (default: the current
@@ -57,6 +61,9 @@ Examine a
 file instead of making one: list its tracks, check that its structure suits
 MiSTer, and look for the Atari header if it has more than one session.
 The audio or game data itself cannot be checked.
+.TP
+.BR \-d ", " \-\-dry\-run
+For a directory of music files, only list the images that would be made.
 .TP
 .BR \-F ", " \-\-fast
 Read audio CDs faster.
@@ -110,6 +117,14 @@ Convert a Jaguar game image, giving the result another name and replacing an old
     cd2cdi \-i "Game (USA).cue" \-n Game \-o ~/cdi \-\-force
 .EE
 .PP
+.SS Convert music files
+See which images a music collection would make, then make them:
+.PP
+.EX
+    cd2cdi \-i ~/Music \-o ~/cdi \-\-dry\-run
+    cd2cdi \-i ~/Music \-o ~/cdi
+.EE
+.PP
 .SS Examine a CDI file
 List the tracks of an image and check its structure:
 .PP
@@ -123,6 +138,43 @@ Check all images in a directory, and name those with problems:
     for f in ~/cdi/*.cdi; do cd2cdi \-c "$f" || echo "BAD: $f"; done
 .EE
 .PP
+.SH MUSIC FILES
+Each directory that has music files in it is an album, and becomes an audio CD
+image named after it:
+.I Artist/Album
+becomes
+.IR "Artist \- Album.cdi" .
+Any format that
+.BR ffmpeg (1)
+can decode works, such as MP3, FLAC, Ogg, Opus, M4A and WAV.
+Characters that are not allowed on an exFAT card are replaced with
+.BR _ .
+.PP
+Tracks are in the order of their disc and track number tags if every file has
+them, without repeats, and otherwise in the order of their file names.
+No pauses are added, and albums that run on between tracks still do.
+.PP
+If an album is a single file with a
+.I .cue
+sheet next to it, the sheet sets where its tracks start.
+.PP
+A CD holds 80 minutes and 99 tracks.
+Longer albums become several images, marked
+.BR "(Disc 1)" ,
+.B (Disc 2)
+and so on. They are divided by their disc numbers, if they have them, and a
+single track that is too long is cut.
+.PP
+Albums whose CDI already exists are skipped, unless
+.B \-\-force
+is given, so the same command also adds new albums.
+If an album fails, the others are still converted, and the exit status is 1.
+.B \-\-name
+can only be used with a single album.
+Each CD needs up to 850 MB for temporary files, and as much again for the
+output.
+.PP
+CD audio has no song titles.
 .SH JAGUAR GAME IMAGES
 A Jaguar game CD has two sessions.
 A cue sheet must mark the second one with a line
@@ -167,4 +219,5 @@ There is NO WARRANTY, to the extent permitted by law.
 .BR cd2opus (1),
 .BR cd2mp3 (1),
 .BR cd2flac (1),
-.BR cdrdao (1)
+.BR cdrdao (1),
+.BR ffmpeg (1)
